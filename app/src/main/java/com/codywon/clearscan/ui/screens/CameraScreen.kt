@@ -116,6 +116,7 @@ fun CameraScreen(
     var shutterFlash by remember { mutableStateOf(false) }
     var isCapturing by remember { mutableStateOf(false) }
     var lastAutoShotMs by remember { mutableLongStateOf(0L) }
+    var lastAutoFocusMs by remember { mutableLongStateOf(0L) }
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
 
     var liveState by remember {
@@ -188,6 +189,37 @@ fun CameraScreen(
                 }
             }
         )
+    }
+
+    // 锁边初步稳定时自动对文档中心触发精准对焦（提前 ~600ms 锁定中心景深，避免上半页轻微失焦发虚！）
+    LaunchedEffect(liveState.stabilityProgress >= 0.18f, isCapturing) {
+        val q = liveState.quad
+        if (q != null && q.size == 4 && liveState.stabilityProgress >= 0.18f && !isCapturing &&
+            liveState.frameWidth > 0 && liveState.frameHeight > 0
+        ) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastAutoFocusMs > 1800L) {
+                val pv = previewViewRef
+                val cam = cameraRef
+                if (pv != null && cam != null && pv.width > 0 && pv.height > 0) {
+                    lastAutoFocusMs = now
+                    val mapped = mapQuadFillCenter(
+                        quad = q,
+                        srcW = liveState.frameWidth.toFloat(),
+                        srcH = liveState.frameHeight.toFloat(),
+                        viewW = pv.width.toFloat(),
+                        viewH = pv.height.toFloat()
+                    )
+                    val cx = mapped.map { it.x }.average().toFloat().coerceIn(0f, pv.width.toFloat())
+                    val cy = mapped.map { it.y }.average().toFloat().coerceIn(0f, pv.height.toFloat())
+                    val pt = pv.meteringPointFactory.createPoint(cx, cy)
+                    val action = FocusMeteringAction.Builder(pt)
+                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                        .build()
+                    cam.cameraControl.startFocusAndMetering(action)
+                }
+            }
+        }
     }
 
     // 开启「自动拍」时：文档稳定锁边满进度后自动触发拍摄（内置 2.4s 冷却，给用户翻页时间）

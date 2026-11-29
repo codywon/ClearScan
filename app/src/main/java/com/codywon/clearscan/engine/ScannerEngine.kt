@@ -599,7 +599,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         bgr: Mat,
         quadNorm: List<QuadPoint>,
         aspectMode: AspectMode,
-        maxOutputSide: Int = 2600
+        maxOutputSide: Int = 3000
     ): Mat {
         val w = bgr.cols()
         val h = bgr.rows()
@@ -1563,8 +1563,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             AspectMode.A4_PORTRAIT -> false
             else -> w > h * 1.08
         }
-        val canvasW = if (isLandscape) 2480 else 1754
-        val canvasH = if (isLandscape) 1754 else 2480
+        val canvasW = if (isLandscape) 2970 else 2100
+        val canvasH = if (isLandscape) 2100 else 2970
         // 紧致优雅的打印级边距（左右 ~5.2%，上下 ~4.6%，内容饱满占据 ~89% 宽，对齐全能扫描王！）
         val marginX = (canvasW * 0.052).roundToInt()
         val marginY = (canvasH * 0.046).roundToInt()
@@ -1658,8 +1658,10 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         // 1. 三通道物理光照场除法归一化：无损剥离手机阴影、折痕灰暗与纸张泛黄（零模糊文字！）
         val norm = illuminationNormalize(warpedBgr, opts.shadowRemoval)
         try {
+            var clarifyScale = 0.55f
             val coreOut: Mat = when (mode) {
                 ScanFilterMode.BW_CRISP -> {
+                    clarifyScale = 0.35f
                     val gray = Mat()
                     val bw = Mat()
                     val bwBgr = Mat()
@@ -1667,7 +1669,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                         Imgproc.cvtColor(norm, gray, Imgproc.COLOR_BGR2GRAY)
                         softSauvolaBw(gray, bw, opts.contrast, opts.brightness)
                         Imgproc.cvtColor(bw, bwBgr, Imgproc.COLOR_GRAY2BGR)
-                        gentleTextClarify(bwBgr, opts.sharpness * 0.35f)
+                        bwBgr.clone()
                     } finally {
                         gray.release()
                         bw.release()
@@ -1676,6 +1678,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
 
                 ScanFilterMode.BW_STAMP -> {
+                    clarifyScale = 0.45f
                     val gray = Mat()
                     val bw = Mat()
                     val bwBgr = Mat()
@@ -1689,7 +1692,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                         val redMask = computeColorInkMask(norm, redOnly = true)
                         boostColorSaturation(norm, stampBoosted, redMask, max(0.8f, opts.stampBoost * 1.2f))
                         alphaBlendBgr(bwBgr, stampBoosted, redMask, blended)
-                        gentleTextClarify(blended, opts.sharpness * 0.45f)
+                        blended.clone()
                     } finally {
                         gray.release()
                         bw.release()
@@ -1700,6 +1703,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
 
                 ScanFilterMode.INK_SAVE -> {
+                    clarifyScale = 0.40f
                     val gray = Mat()
                     val outGray = Mat()
                     val outBgr = Mat()
@@ -1707,12 +1711,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                         Imgproc.cvtColor(norm, gray, Imgproc.COLOR_BGR2GRAY)
                         applyInkSaveGray(gray, outGray)
                         Imgproc.cvtColor(outGray, outBgr, Imgproc.COLOR_GRAY2BGR)
-                        val t = applyToneAdjust(outBgr, opts.brightness, opts.contrast)
-                        try {
-                            gentleTextClarify(t, opts.sharpness * 0.4f)
-                        } finally {
-                            t.release()
-                        }
+                        applyToneAdjust(outBgr, opts.brightness, opts.contrast)
                     } finally {
                         gray.release()
                         outGray.release()
@@ -1721,34 +1720,36 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
 
                 ScanFilterMode.MAGIC_COLOR -> {
+                    clarifyScale = 0.50f
                     val magic = applyNativePdfEnhance(norm, opts, preserveAllColor = true)
-                    val toned = applyToneAdjust(magic, opts.brightness, opts.contrast)
-                    magic.release()
                     try {
-                        gentleTextClarify(toned, opts.sharpness * 0.45f)
+                        applyToneAdjust(magic, opts.brightness, opts.contrast)
                     } finally {
-                        toned.release()
+                        magic.release()
                     }
                 }
 
                 ScanFilterMode.SUPER_HD, ScanFilterMode.ORIGINAL -> {
+                    clarifyScale = 0.60f
                     val hd = applyNativePdfEnhance(norm, opts, preserveAllColor = false)
-                    val toned = applyToneAdjust(hd, opts.brightness, opts.contrast)
-                    hd.release()
                     try {
-                        gentleTextClarify(toned, opts.sharpness * 0.50f)
+                        applyToneAdjust(hd, opts.brightness, opts.contrast)
                     } finally {
-                        toned.release()
+                        hd.release()
                     }
                 }
             }
 
-            // 2. 自动净化四边黑角/黑斑（骑缝章 100% 豁免保护）+ 纸底孤立噪点/模糊灰斑净化，再按标准 A4 排版出成品
+            // 2. 贴边黑角净化 + 纸底孤立噪点净化 -> 先排版到目标 254 DPI A4 像素网格 -> 最后做原生分辨率微距提锐（杜绝缩放二次揉糊！）
             cleanBorderArtifacts(coreOut)
             cleanDocumentSpeckles(coreOut)
-            val finalFramed = frameDocumentOutput(coreOut, opts.aspectMode)
+            val framed = frameDocumentOutput(coreOut, opts.aspectMode)
             coreOut.release()
-            return finalFramed
+            return try {
+                gentleTextClarify(framed, opts.sharpness * clarifyScale)
+            } finally {
+                framed.release()
+            }
         } finally {
             norm.release()
         }
@@ -1999,9 +2000,64 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             val localMaxArr = FloatArray(n)
             lMaxFull.get(0, 0, localMaxArr)
 
-            // 纤细正文校准：提高深黑正文 decay 至 64（消除笔画发粗感），且仅对真实浅灰文字行 (localMax in 24..88) 适度提浓，严禁放大空白纸纹！
-            val baseDecay = if (preserveAllColor) 70.0 else 64.0
-            val faintBoostSpan = if (preserveAllColor) 22.0 else 28.0
+            // 4. v1.8 光学反模糊重建：局部失焦感知 + 非负阻尼 Richardson-Lucy 墨迹反卷积 + 字符级峰值参考场
+            //    只对失焦发虚区强力反卷积去灰晕，已清晰区保持纤细原貌且白底零白边振铃！
+            val blurWArr = FloatArray(n)
+            val dipSharpArr = FloatArray(n)
+            val charPeakArr = FloatArray(n)
+            val gx = Mat()
+            val gy = Mat()
+            val gradMat = Mat()
+            val peakRawMat = Mat()
+            val gradCharMat = Mat()
+            val blurWMat = Mat(h, w, CvType.CV_32FC1)
+            val dipSharpMat = Mat(h, w, CvType.CV_32FC1)
+            val peakSharpMat = Mat()
+            val kChar = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0))
+            try {
+                Imgproc.Sobel(dipMat, gx, CvType.CV_32F, 1, 0, 3)
+                Imgproc.Sobel(dipMat, gy, CvType.CV_32F, 0, 1, 3)
+                Core.magnitude(gx, gy, gradMat)
+                Imgproc.dilate(dipMat, peakRawMat, kChar)
+                Imgproc.dilate(gradMat, gradCharMat, kChar)
+
+                val peakRawArr = FloatArray(n)
+                val gradCharArr = FloatArray(n)
+                peakRawMat.get(0, 0, peakRawArr)
+                gradCharMat.get(0, 0, gradCharArr)
+
+                for (i in 0 until n) {
+                    val sharpRatio = (gradCharArr[i] * 0.25f) / max(peakRawArr[i], 22f)
+                    blurWArr[i] = ((0.72f - sharpRatio) / 0.28f).coerceIn(0f, 1f)
+                }
+                blurWMat.put(0, 0, blurWArr)
+                Imgproc.GaussianBlur(blurWMat, blurWMat, Size(0.0, 0.0), 6.0, 6.0, Core.BORDER_REPLICATE)
+                blurWMat.get(0, 0, blurWArr)
+
+                val rlSigma = max(0.85, 1.15 * (min(w, h).toDouble() / 1754.0))
+                val dipRlArr = deconvolveInkDip(dipMat, rlSigma, iters = 3)
+                for (i in 0 until n) {
+                    val rlMix = 0.20f + 0.75f * blurWArr[i]
+                    dipSharpArr[i] = dipArr[i] * (1f - rlMix) + dipRlArr[i] * rlMix
+                }
+                dipSharpMat.put(0, 0, dipSharpArr)
+                Imgproc.dilate(dipSharpMat, peakSharpMat, kChar)
+                peakSharpMat.get(0, 0, charPeakArr)
+            } finally {
+                gx.release()
+                gy.release()
+                gradMat.release()
+                peakRawMat.release()
+                gradCharMat.release()
+                blurWMat.release()
+                dipSharpMat.release()
+                peakSharpMat.release()
+                kChar.release()
+            }
+
+            // 纤细激光印刷体曲线：清晰区沿用纤细指数曲线；失焦发虚区切入高起跳点 S 曲线，剥除灰晕并压实笔划核心！
+            val baseDecay = if (preserveAllColor) 72.0 else 68.0
+            val faintBoostSpan = if (preserveAllColor) 22.0 else 26.0
             val boost = opts.stampBoost.coerceIn(0f, 1.5f)
 
             idx = 0
@@ -2010,15 +2066,16 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 val aOff = (bytes[idx + 1].toInt() and 0xFF) - 128f
                 val bOff = (bytes[idx + 2].toInt() and 0xFF) - 128f
 
-                val dip = dipArr[i]
+                val dip = dipSharpArr[i]
                 val lMax = localMaxArr[i]
+                val bw = blurWArr[i]
                 val inInk = (inkZoneBytes[i].toInt() and 0xFF) > 0
                 val isTrueFaintRow = lMax in 24f..88f
-                // 空白区严守 13.5 死区防灰斑；正常黑字 5.2 保纤细边缘；真实浅灰行 3.2 防细号断笔
+                // 空白区严守 14.0 死区防灰斑；正常黑字 6.0 保纤细边缘；真实浅灰行 3.2 防细号断笔
                 val dead = when {
-                    !inInk -> 13.5f
+                    !inInk -> 14.0f
                     isTrueFaintRow -> 3.2f
-                    else -> 5.2f
+                    else -> 6.0f
                 }
                 val effDip = max(0f, dip - dead)
 
@@ -2028,10 +2085,23 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     0f
                 }
                 val decay = baseDecay - faintBoostSpan * faintRatio
-                val inkDark = (255.0 * (1.0 - exp(-effDip / decay))).toFloat()
-                val absDark = ((165f - lIn) * 1.45f).coerceIn(0f, 255f)
+                val expDark = (1.0 - exp(-effDip / decay)).toFloat()
+
+                // 字符级相对峰值 S 曲线：失焦区抬高下切点至 0.44 剔除外圈模糊灰晕、重新撑开 e/o/0 中孔
+                val peakRef = charPeakArr[i].coerceIn(68f, 210f)
+                val lowCut = 0.30f + 0.14f * bw
+                val highCut = 0.80f + 0.05f * bw
+                val tNorm = effDip / max(peakRef - dead, 38f)
+                val sRaw = ((tNorm - lowCut) / max(0.05f, highCut - lowCut)).coerceIn(0f, 1f)
+                val sCurve = sRaw * sRaw * (3f - 2f * sRaw)
+                val absGate = ((effDip - 4f) / 24f).coerceIn(0f, 1f)
+
+                val scW = if (preserveAllColor) (0.12f + 0.48f * bw) else (0.18f + 0.62f * bw)
+                val inkStrength = (sCurve * absGate * scW + expDark * (1f - scW)).coerceIn(0f, 1f)
+                val inkDark = 255f * inkStrength
+                val absDark = ((158f - lIn) * 1.45f).coerceIn(0f, 255f)
                 var lOut = (255f - max(inkDark, absDark)).coerceIn(0f, 255f)
-                if (!inInk && lOut > 240f) lOut = 255f
+                if (!inInk && lOut > 238f) lOut = 255f
 
                 val bgFade = ((lOut - 232f) / 18f).coerceIn(0f, 1f)
                 val chroma = hypot(aOff.toDouble(), bOff.toDouble()).toFloat()
@@ -2389,6 +2459,51 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     }
 
     /**
+     * 非负阻尼 Richardson-Lucy 墨迹密度反卷积：
+     * 直接作用在非负墨迹深度 dip (>= 0) 上，纯白纸面 (dip=0) 绝无白边振铃，
+     * 将景深微糊扩散到外圈的灰晕能量收拢回真实笔划中心，恢复纤细锐利字形。
+     */
+    private fun deconvolveInkDip(dipMat: Mat, sigma: Double, iters: Int = 3): FloatArray {
+        val h = dipMat.rows()
+        val w = dipMat.cols()
+        val n = w * h
+        val obs = FloatArray(n)
+        dipMat.get(0, 0, obs)
+        val est = obs.copyOf()
+        val convArr = FloatArray(n)
+        val ratioArr = FloatArray(n)
+        val corrArr = FloatArray(n)
+
+        val estMat = Mat(h, w, CvType.CV_32FC1)
+        val convMat = Mat()
+        val ratioMat = Mat(h, w, CvType.CV_32FC1)
+        val corrMat = Mat()
+        val eps = 5.0f
+        try {
+            for (iter in 0 until iters) {
+                estMat.put(0, 0, est)
+                Imgproc.GaussianBlur(estMat, convMat, Size(0.0, 0.0), sigma, sigma, Core.BORDER_REPLICATE)
+                convMat.get(0, 0, convArr)
+                for (i in 0 until n) {
+                    ratioArr[i] = ((obs[i] + eps) / (convArr[i] + eps)).coerceIn(0.30f, 2.25f)
+                }
+                ratioMat.put(0, 0, ratioArr)
+                Imgproc.GaussianBlur(ratioMat, corrMat, Size(0.0, 0.0), sigma, sigma, Core.BORDER_REPLICATE)
+                corrMat.get(0, 0, corrArr)
+                for (i in 0 until n) {
+                    est[i] = (est[i] * corrArr[i]).coerceIn(0f, 255f)
+                }
+            }
+            return est
+        } finally {
+            estMat.release()
+            convMat.release()
+            ratioMat.release()
+            corrMat.release()
+        }
+    }
+
+    /**
      * 克制的亚像素微距清晰化：仅在小半径边缘处做限幅提锐，零白边光晕、零小字母加粗黏连。
      */
     private fun gentleTextClarify(bgr: Mat, amount: Float): Mat {
@@ -2402,7 +2517,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
             Core.split(lab, channels)
             channels[0].convertTo(lFloat, CvType.CV_32FC1)
-            Imgproc.GaussianBlur(lFloat, blurFine, Size(0.0, 0.0), 0.85)
+            Imgproc.GaussianBlur(lFloat, blurFine, Size(0.0, 0.0), 0.95)
 
             val n = bgr.cols() * bgr.rows()
             val lArr = FloatArray(n)
@@ -2414,9 +2529,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             for (i in 0 until n) {
                 val lv = lArr[i]
                 val diff = lv - fArr[i]
-                val edgeW = ((abs(diff) - 2.5f) / 6.0f).coerceIn(0f, 1f)
-                val nonBg = ((252f - lv) / 20.0f).coerceIn(0f, 1f)
-                val delta = (amount * diff * edgeW * nonBg).coerceIn(-26f, 26f)
+                val edgeW = ((abs(diff) - 2.2f) / 5.5f).coerceIn(0f, 1f)
+                val nonBg = ((252f - lv) / 18.0f).coerceIn(0f, 1f)
+                val delta = (amount * diff * edgeW * nonBg).coerceIn(-30f, 30f)
                 outL[i] = (lv + delta).roundToInt().coerceIn(0, 255).toByte()
             }
             channels[0].put(0, 0, outL)
