@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 简洁高级的白色扫描纸页 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,26 L62,26 L74,38 L74,80 C74,82.2 72.2,84 70,84 L38,84 C35.8,84 34,82.2 34,80 Z" />
+    <!-- 折角 -->
+    <path
+        android:fillColor="#CCFBF1"
+        android:pathData="M62,26 L74,38 L64,38 C62.9,38 62,37.1 62,36 Z" />
+    <!-- 文档文字线条 -->
+    <path
+        android:fillColor="#0F766E"
+        android:pathData="M42,46 L66,46 L66,49.5 L42,49.5 Z" />
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M42,56 L66,56 L66,59 L42,59 Z" />
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M42,65 L58,65 L58,68 L42,68 Z" />
+    <!-- 青色激光扫描线 -->
+    <path
+        android:fillColor="#2DD4BF"
+        android:pathData="M24,52.5 L84,52.5 L84,55.5 L24,55.5 Z" />
+    <!-- 四角扫描对准框 -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M26,35 L26,26 L35,26 M73,26 L82,26 L82,35 M82,73 L82,82 L73,82 M35,82 L26,82 L26,73" />
+</vector>
