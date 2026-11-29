@@ -44,7 +44,8 @@ data class ScanPipelineResult(
     val warped: Bitmap,
     val processed: Bitmap,
     val processMs: Int,
-    val dewarpEngine: String
+    val dewarpEngine: String,
+    val effectiveQuad: List<QuadPoint>? = null
 )
 
 /**
@@ -529,20 +530,29 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
 
         try {
             var dewarpEngine = "none"
-            if (opts.dewarp && allowUvDoc) {
-                // 仅在透视单应测得真实 3D 强弯曲（如拱起厚书页）且网格健康时启用 UVDoc；
-                // 单页平纸/微弯文档自动返回 null，严格走零畸变 DocAligner+OpenCV 透视拉直 + 全局光滑文本行拉直！
-                val uvOut = aiModels.dewarpBgr(origBgr, hasBackground = true, skipIfFlat = true)
-                if (uvOut != null) {
-                    warped = uvOut
+            var chosenQuad = quadNorm
+            if (allowUvDoc && aiModels.isUvDocReady) {
+                // 运行 488x712 UVDoc 并做 1395 点 RANSAC 透视单应拟合：
+                // - 真正弯曲厚书页（curvature >= 0.052 且网格健康）：执行 3D 展平；
+                // - 平纸/微弯单页纸：用 UVDoc 全纸 RANSAC 单应四角与 DocAligner 四角仲裁，
+                //   兼得 UVDoc 不裁半页空白的全纸边界能力 + 零畸变平面透视的绝对笔直！
+                val uvRes = aiModels.analyzeAndDewarpBgr(origBgr, hasBackground = true, skipIfFlat = true)
+                if (opts.dewarp && uvRes?.dewarpedBgr != null) {
+                    warped = uvRes.dewarpedBgr
                     dewarpEngine = "uvdoc_onnx"
+                    uvRes.fittedQuadNorm?.let { chosenQuad = it }
                 } else {
-                    dewarpEngine = "flat_auto"
+                    uvRes?.dewarpedBgr?.release()
+                    val uvQuad = uvRes?.fittedQuadNorm
+                    if (uvQuad != null) {
+                        chosenQuad = chooseBetterQuad(origBgr, quadNorm, uvQuad)
+                    }
+                    dewarpEngine = if (opts.dewarp) "flat_auto" else "none"
                 }
             }
 
             if (warped == null) {
-                warped = perspectiveWarp(origBgr, quadNorm, opts.aspectMode)
+                warped = perspectiveWarp(origBgr, chosenQuad, opts.aspectMode)
             }
             // 透视/展平完成后立即释放全尺寸原图 Mat，降低后续增强阶段内存峰值
             origBgr.release()
@@ -588,7 +598,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 warped = warpedBmp,
                 processed = processedBmp,
                 processMs = elapsed,
-                dewarpEngine = dewarpEngine
+                dewarpEngine = dewarpEngine,
+                effectiveQuad = chosenQuad
             )
         } finally {
             origBgr.release()
@@ -596,6 +607,49 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             rotated?.release()
             deskewed?.release()
             enhanced?.release()
+        }
+    }
+
+    /**
+     * 仲裁 DocAligner/OpenCV 四角与 UVDoc 1395点 RANSAC 透视单应四角：
+     * - 当 DocAligner/OpenCV 在半页留白/浅桌面上把底边误裁在内部横线上（面积偏小）或与 UVDoc 显著分歧时，
+     *   自动采用 UVDoc 全纸 RANSAC 单应四角（并叠加骑缝章保护微内缩），兼顾全纸完整性与绝对直线透视！
+     */
+    private fun chooseBetterQuad(
+        origBgr: Mat,
+        detQuad: List<QuadPoint>,
+        uvQuad: List<QuadPoint>
+    ): List<QuadPoint> {
+        val w = origBgr.cols()
+        val h = origBgr.rows()
+        val uvPx = orderQuadPoints(uvQuad.map { Point((it.x * w).toDouble(), (it.y * h).toDouble()) })
+        val (uvValid, uvScore) = validateConvexQuad(uvPx, w, h)
+        if (!uvValid || uvScore < 0.42f) return detQuad
+
+        val detPx = orderQuadPoints(detQuad.map { Point((it.x * w).toDouble(), (it.y * h).toDouble()) })
+        val (detValid, _) = validateConvexQuad(detPx, w, h)
+        if (!detValid) {
+            val refined = shrinkQuadInwardAdaptive(origBgr, uvPx, 0.004, w, h)
+            return toNormQuad(refined, w, h)
+        }
+
+        val detMop = MatOfPoint(*detPx.toTypedArray())
+        val uvMop = MatOfPoint(*uvPx.toTypedArray())
+        val detArea = Imgproc.contourArea(detMop)
+        val uvArea = Imgproc.contourArea(uvMop)
+        detMop.release()
+        uvMop.release()
+
+        val meanDiff = (0 until 4).map { i ->
+            hypot((detPx[i].x - uvPx[i].x) / w, (detPx[i].y - uvPx[i].y) / h)
+        }.average()
+
+        // DocAligner 裁掉部分空白纸面（面积明显小于 UVDoc）或明显跑偏（>4.2%）-> 采用 UVDoc 全纸单应四角！
+        return if (detArea < uvArea * 0.90 || meanDiff > 0.042) {
+            val refined = shrinkQuadInwardAdaptive(origBgr, uvPx, 0.004, w, h)
+            toNormQuad(refined, w, h)
+        } else {
+            detQuad
         }
     }
 

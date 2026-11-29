@@ -129,12 +129,18 @@ class DocumentRepository(
                 if (thumb !== result.processed) thumb.recycle()
             }
             val now = System.currentTimeMillis()
+            val savedQuad = result.effectiveQuad ?: det.quad
+            val savedSource = if (result.effectiveQuad != null && result.effectiveQuad != det.quad) {
+                "uvdoc_homography"
+            } else {
+                det.source
+            }
             return ScanPage(
                 id = pageId,
                 createdAt = now,
                 updatedAt = now,
-                quad = det.quad,
-                detectSource = det.source,
+                quad = savedQuad,
+                detectSource = savedSource,
                 options = options,
                 width = result.processed.width,
                 height = result.processed.height,
@@ -208,9 +214,10 @@ class DocumentRepository(
                 if (thumb !== result.processed) thumb.recycle()
             }
             val now = System.currentTimeMillis()
+            val finalQuad = if (targetSource == "manual") targetQuad else (result.effectiveQuad ?: targetQuad)
             val updatedPage = page.copy(
                 updatedAt = now,
-                quad = targetQuad,
+                quad = finalQuad,
                 detectSource = targetSource,
                 options = targetOpts,
                 width = result.processed.width,

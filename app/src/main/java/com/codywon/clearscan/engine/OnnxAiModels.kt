@@ -8,6 +8,7 @@ import android.content.Context
 import android.util.Half
 import android.util.Log
 import com.codywon.clearscan.data.QuadPoint
+import org.opencv.calib3d.Calib3d
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
@@ -27,8 +28,14 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
+data class UvDocAnalysisResult(
+    val dewarpedBgr: Mat?,
+    val fittedQuadNorm: List<QuadPoint>?,
+    val curvature3D: Float
+)
+
 /**
- * 本地离线 ONNX AI 引擎（v1.1 全面优化版）：
+ * 本地离线 ONNX AI 引擎（v1.9.1 透视单应四角融合版）：
  * 1. DocAligner (lcnet100_h_e_bifpn_256_fp32.onnx): 复杂背景下鲁棒定位文档四角，后续由 ScannerEngine 亚像素精修
  * 2. UVDoc (uvdoc.onnx, FP16):
  *    - 接收含背景原图（或自动外扩柔和边框），彻底消除纯白纸边缘幻觉
@@ -252,26 +259,38 @@ class OnnxAiModels(private val context: Context) {
     }
 
     /**
-     * 安全平滑版 UVDoc 曲面展平：
-     * - hasBackground=true 表示输入为含桌面背景的原始拍照图（UVDoc 最理想输入）
-     * - hasBackground=false 时自动外扩 10% 暗灰背景框避免边缘幻觉
-     * - skipIfFlat=true 时检测纸张实际弯曲度，若为平纸返回 null 避免无谓扭曲字体
+     * 安全平滑版 UVDoc 曲面展平（兼容旧调用入口）。
      */
     fun dewarpBgr(
         bgrMat: Mat,
         hasBackground: Boolean = true,
         skipIfFlat: Boolean = true
-    ): Mat? {
+    ): Mat? = analyzeAndDewarpBgr(bgrMat, hasBackground, skipIfFlat)?.dewarpedBgr
+
+    /**
+     * UVDoc 全纸网格分析与条件展平（v1.9.1 核心升级）：
+     * 1. 用 488x712 高分辨率 UVDoc 预测全纸 45x31 (1395点) UV 网格（半页留白/浅色桌面照样完整覆盖整张纸！）；
+     * 2. 对 1395 个网格点执行紧致 RANSAC 透视单应矩阵拟合，剔除局部角部抖动/捏扁，反推出绝对笔直的全纸四角 `fittedQuadNorm`；
+     * 3. 用该最优单应矩阵测算真实 3D 非平面弯曲度：
+     *    - 平纸或微弯单页纸（curvature < 0.052）：返回 `dewarpedBgr = null` + 精准 `fittedQuadNorm`，
+     *      交由零畸变 `perspectiveWarp` + 全局 2D 光滑文本行拉直（彻底消灭左上角捏斜与误裁半页！）；
+     *    - 真正拱起的 3D 书页（curvature >= 0.052 且网格健康）：执行平滑正则化 3D 曲面展平。
+     */
+    fun analyzeAndDewarpBgr(
+        bgrMat: Mat,
+        hasBackground: Boolean = true,
+        skipIfFlat: Boolean = true
+    ): UvDocAnalysisResult? {
         val session = ensureUvDoc() ?: return null
         val inW = 488
         val inH = 712
 
+        val padX = if (hasBackground) 0 else (bgrMat.cols() * 0.10f).toInt().coerceAtLeast(24)
+        val padY = if (hasBackground) 0 else (bgrMat.rows() * 0.10f).toInt().coerceAtLeast(24)
         val paddedInput = Mat()
         if (hasBackground) {
             bgrMat.copyTo(paddedInput)
         } else {
-            val padX = (bgrMat.cols() * 0.10f).toInt().coerceAtLeast(24)
-            val padY = (bgrMat.rows() * 0.10f).toInt().coerceAtLeast(24)
             Core.copyMakeBorder(
                 bgrMat,
                 paddedInput,
@@ -338,16 +357,30 @@ class OnnxAiModels(private val context: Context) {
                         for (i in 0 until gridCount) normY[i] = outFloat.get(gridCount + i)
                     }
 
-                    // 1. 用精确透视单应矩阵（而非双线性平面）检测真实 3D 非平面弯曲度：
-                    //    斜拍 20°~40° 的完全平纸透视单应残差接近 0，彻底消灭平纸误触发 UVDoc 导致的左上角捏斜与发虚！
-                    val curvature = measureNonPlanarCurvature(normX, normY, gridW, gridH)
-                    Log.i(TAG, "UVDoc measured projective 3D curvature = %.4f".format(curvature))
-                    if (skipIfFlat && curvature < 0.048f) {
-                        // 单页平整或微弯纸张跳过自由神经网络网格，走零畸变 DocAligner+OpenCV 透视拉直 + 全局 2D 光滑文本行展平！
-                        return null
+                    // 1. 1395 点紧致 RANSAC 透视单应矩阵拟合：
+                    //    同时获得去角部捏扁的全纸四角 fittedQuad + 真实 3D 非平面弯曲度 curvature3D！
+                    val (fittedQuad, curvature) = fitHomographyQuadAndCurvature(
+                        normX = normX,
+                        normY = normY,
+                        gridW = gridW,
+                        gridH = gridH,
+                        padX = padX,
+                        padY = padY,
+                        origW = bgrMat.cols(),
+                        origH = bgrMat.rows(),
+                        paddedW = paddedInput.cols(),
+                        paddedH = paddedInput.rows()
+                    )
+                    Log.i(TAG, "UVDoc RANSAC projective 3D curvature = %.4f, quadReady=%s".format(curvature, fittedQuad != null))
+                    if (skipIfFlat && curvature < 0.052f) {
+                        return UvDocAnalysisResult(
+                            dewarpedBgr = null,
+                            fittedQuadNorm = fittedQuad,
+                            curvature3D = curvature
+                        )
                     }
 
-                    // 2. 二维高斯平滑正则化 UV 网格：滤除神经网络逐格高频抖动，彻底消灭横线波浪与小字扭曲！
+                    // 2. 二维高斯平滑正则化 UV 网格：滤除神经网络逐格高频抖动
                     val gxMat = Mat(gridH, gridW, CvType.CV_32FC1)
                     val gyMat = Mat(gridH, gridW, CvType.CV_32FC1)
                     val gxSmooth = Mat()
@@ -366,13 +399,17 @@ class OnnxAiModels(private val context: Context) {
                         gySmooth.release()
                     }
 
-                    // 2.5 网格雅可比健康度硬校验：拦截半页留白导致的局部异常拉伸、折叠或局部剧烈错切
+                    // 2.5 网格雅可比健康度硬校验
                     if (!isUvGridGeometricallyHealthy(normX, normY, gridW, gridH)) {
-                        Log.w(TAG, "UVDoc grid failed Jacobian health check; falling back to planar perspective")
-                        return null
+                        Log.w(TAG, "UVDoc grid failed Jacobian health check; using RANSAC projective quad")
+                        return UvDocAnalysisResult(
+                            dewarpedBgr = null,
+                            fittedQuadNorm = fittedQuad,
+                            curvature3D = curvature
+                        )
                     }
 
-                    // 3. 精确 align_corners 双线性插值构造输出尺寸 mapX / mapY（零三次插值过冲震荡！）
+                    // 3. 精确 align_corners 双线性插值构造输出尺寸 mapX / mapY
                     val srcW = paddedInput.cols().toFloat()
                     val srcH = paddedInput.rows().toFloat()
                     val outW = bgrMat.cols()
@@ -421,7 +458,11 @@ class OnnxAiModels(private val context: Context) {
                     val unwarped = Mat()
                     try {
                         Imgproc.remap(paddedInput, unwarped, mapX, mapY, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
-                        return unwarped
+                        return UvDocAnalysisResult(
+                            dewarpedBgr = unwarped,
+                            fittedQuadNorm = fittedQuad,
+                            curvature3D = curvature
+                        )
                     } catch (e: Exception) {
                         unwarped.release()
                         throw e
@@ -438,6 +479,91 @@ class OnnxAiModels(private val context: Context) {
             paddedInput.release()
             rgbSmall.release()
             bgrSmall.release()
+        }
+    }
+
+    /**
+     * 对 UVDoc 全部 45x31 (1395 个) 网格点做紧致 RANSAC 透视单应矩阵拟合：
+     * - 将局部角部捏扁/抖动视为外点自动剔除，反推出绝对笔直的纸张 4 角点；
+     * - 同时输出 90 分位 3D 非平面弯曲残差，彻底消除斜拍平纸假弯曲误判。
+     */
+    private fun fitHomographyQuadAndCurvature(
+        normX: FloatArray,
+        normY: FloatArray,
+        gridW: Int,
+        gridH: Int,
+        padX: Int,
+        padY: Int,
+        origW: Int,
+        origH: Int,
+        paddedW: Int,
+        paddedH: Int
+    ): Pair<List<QuadPoint>?, Float> {
+        val count = gridW * gridH
+        val srcArr = Array(count) { Point() }
+        val dstArr = Array(count) { Point() }
+        var k = 0
+        for (r in 0 until gridH) {
+            val v = (r.toDouble() / max(1, gridH - 1)) * 2.0 - 1.0
+            for (c in 0 until gridW) {
+                val u = (c.toDouble() / max(1, gridW - 1)) * 2.0 - 1.0
+                srcArr[k] = Point(u, v)
+                dstArr[k] = Point(normX[k].toDouble(), normY[k].toDouble())
+                k++
+            }
+        }
+        val srcMat = MatOfPoint2f(*srcArr)
+        val dstMat = MatOfPoint2f(*dstArr)
+        var hMat: Mat? = null
+        try {
+            hMat = Calib3d.findHomography(srcMat, dstMat, Calib3d.RANSAC, 0.008)
+            if (hMat == null || hMat.empty() || hMat.rows() != 3 || hMat.cols() != 3) {
+                return null to measureNonPlanarCurvature(normX, normY, gridW, gridH)
+            }
+            val h = DoubleArray(9)
+            hMat.get(0, 0, h)
+
+            val residuals = FloatArray(count)
+            for (i in 0 until count) {
+                val u = srcArr[i].x
+                val v = srcArr[i].y
+                val den = h[6] * u + h[7] * v + h[8]
+                val px = if (abs(den) > 1e-6) (h[0] * u + h[1] * v + h[2]) / den else 0.0
+                val py = if (abs(den) > 1e-6) (h[3] * u + h[4] * v + h[5]) / den else 0.0
+                residuals[i] = hypot(dstArr[i].x - px, dstArr[i].y - py).toFloat()
+            }
+            residuals.sort()
+            val p90 = residuals[(residuals.size * 0.90).toInt().coerceIn(0, residuals.lastIndex)]
+
+            val idealCorners = arrayOf(
+                Point(-1.0, -1.0),
+                Point(1.0, -1.0),
+                Point(1.0, 1.0),
+                Point(-1.0, 1.0)
+            )
+            val quad = ArrayList<QuadPoint>(4)
+            for (pt in idealCorners) {
+                val u = pt.x
+                val v = pt.y
+                val den = h[6] * u + h[7] * v + h[8]
+                if (abs(den) < 1e-6) return null to p90
+                val nx = (h[0] * u + h[1] * v + h[2]) / den
+                val ny = (h[3] * u + h[4] * v + h[5]) / den
+                // 还原 padded 像素再扣除 padX/padY 得到原图归一化 [0, 1] 坐标
+                val pxPad = (nx + 1.0) * 0.5 * (paddedW - 1.0)
+                val pyPad = (ny + 1.0) * 0.5 * (paddedH - 1.0)
+                val qx = ((pxPad - padX) / max(1, origW - 1)).toFloat().coerceIn(0f, 1f)
+                val qy = ((pyPad - padY) / max(1, origH - 1)).toFloat().coerceIn(0f, 1f)
+                quad.add(QuadPoint(qx, qy))
+            }
+            return quad to p90
+        } catch (e: Exception) {
+            Log.w(TAG, "UVDoc RANSAC homography failed", e)
+            return null to measureNonPlanarCurvature(normX, normY, gridW, gridH)
+        } finally {
+            srcMat.release()
+            dstMat.release()
+            hMat?.release()
         }
     }
 
