@@ -236,8 +236,13 @@ fun DocumentDetailScreen(
                             shape = RoundedCornerShape(999.dp),
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
                         ) {
+                            val badgeText = when (currentPage.dewarpEngine) {
+                                "uvdoc_onnx" -> "已开启 AI 曲面展平"
+                                "flat_auto" -> "已识别为平纸 · 自动精纠偏"
+                                else -> "已开启智能展平"
+                            }
                             Text(
-                                text = if (currentPage.dewarpEngine == "uvdoc_onnx") "已开启 AI 曲面展平" else "已开启几何展平",
+                                text = badgeText,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                 style = MaterialTheme.typography.labelSmall,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)

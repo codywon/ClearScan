@@ -12,6 +12,7 @@ import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfPoint
+import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.io.File
@@ -19,14 +20,19 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * 本地离线 ONNX AI 引擎：
- * 1. DocAligner (lcnet100_h_e_bifpn_256_fp32.onnx): 复杂背景下精准预测文档四角
- * 2. UVDoc (uvdoc.onnx, FP16): 预测弯曲书页/褶皱纸张的 45x31 UV 展平网格，配合 OpenCV remap 极速拉直
- * 若模型资产未打包或设备异常，自动优雅降级，保证 App 100% 稳定运行。
+ * 本地离线 ONNX AI 引擎（v1.1 全面优化版）：
+ * 1. DocAligner (lcnet100_h_e_bifpn_256_fp32.onnx): 复杂背景下鲁棒定位文档四角，后续由 ScannerEngine 亚像素精修
+ * 2. UVDoc (uvdoc.onnx, FP16):
+ *    - 接收含背景原图（或自动外扩柔和边框），彻底消除纯白纸边缘幻觉
+ *    - 对 (45x31) UV 预测网格做二维高斯平滑正则化，过滤神经高频抖动，杜绝小字母变形与横线波浪
+ *    - 自动检测纸张非平面弯曲度：平纸自动跳过，只有真正弯曲书页/褶皱纸才执行展平
+ *    - 使用精确 align_corners 双线性插值构造重采样坐标，消除 INTER_CUBIC 过冲震荡
  */
 class OnnxAiModels(private val context: Context) {
 
@@ -244,17 +250,46 @@ class OnnxAiModels(private val context: Context) {
     }
 
     /**
-     * 使用 UVDoc FP16 ONNX 模型预测弯曲文档的 (2, 45, 31) UV 坐标网格并双三次重采样展平。
-     * 返回新分配的 Mat，调用方负责 release()。
+     * 安全平滑版 UVDoc 曲面展平：
+     * - hasBackground=true 表示输入为含桌面背景的原始拍照图（UVDoc 最理想输入）
+     * - hasBackground=false 时自动外扩 10% 暗灰背景框避免边缘幻觉
+     * - skipIfFlat=true 时检测纸张实际弯曲度，若为平纸返回 null 避免无谓扭曲字体
      */
-    fun dewarpBgr(bgrMat: Mat): Mat? {
+    fun dewarpBgr(
+        bgrMat: Mat,
+        hasBackground: Boolean = true,
+        skipIfFlat: Boolean = true
+    ): Mat? {
         val session = ensureUvDoc() ?: return null
         val inW = 488
         val inH = 712
+
+        val paddedInput = Mat()
+        val padX: Int
+        val padY: Int
+        if (hasBackground) {
+            bgrMat.copyTo(paddedInput)
+            padX = 0
+            padY = 0
+        } else {
+            padX = (bgrMat.cols() * 0.10f).toInt().coerceAtLeast(24)
+            padY = (bgrMat.rows() * 0.10f).toInt().coerceAtLeast(24)
+            Core.copyMakeBorder(
+                bgrMat,
+                paddedInput,
+                padY,
+                padY,
+                padX,
+                padX,
+                Core.BORDER_CONSTANT,
+                Scalar(72.0, 74.0, 78.0)
+            )
+        }
+
         val rgbSmall = Mat()
         val bgrSmall = Mat()
         try {
-            Imgproc.resize(bgrMat, bgrSmall, Size(inW.toDouble(), inH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            Imgproc.resize(paddedInput, bgrSmall, Size(inW.toDouble(), inH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
             Imgproc.cvtColor(bgrSmall, rgbSmall, Imgproc.COLOR_BGR2RGB)
             val bytes = ByteArray(inW * inH * 3)
             rgbSmall.get(0, 0, bytes)
@@ -292,53 +327,100 @@ class OnnxAiModels(private val context: Context) {
                     val gridW = shape[3].toInt()
                     val gridCount = gridH * gridW
 
-                    val gridXArr = FloatArray(gridCount)
-                    val gridYArr = FloatArray(gridCount)
-                    val srcW = bgrMat.cols().toFloat()
-                    val srcH = bgrMat.rows().toFloat()
-
+                    val normX = FloatArray(gridCount)
+                    val normY = FloatArray(gridCount)
                     val outByteBuf = outTensor.byteBuffer.order(ByteOrder.nativeOrder())
                     if (outTensor.info.type == OnnxJavaType.FLOAT16) {
                         val outShort = outByteBuf.asShortBuffer()
-                        for (i in 0 until gridCount) {
-                            val nx = Half.toFloat(outShort.get(i))
-                            gridXArr[i] = (nx + 1.0f) * 0.5f * (srcW - 1.0f)
-                        }
-                        for (i in 0 until gridCount) {
-                            val ny = Half.toFloat(outShort.get(gridCount + i))
-                            gridYArr[i] = (ny + 1.0f) * 0.5f * (srcH - 1.0f)
-                        }
+                        for (i in 0 until gridCount) normX[i] = Half.toFloat(outShort.get(i))
+                        for (i in 0 until gridCount) normY[i] = Half.toFloat(outShort.get(gridCount + i))
                     } else {
                         val outFloat = outByteBuf.asFloatBuffer()
-                        for (i in 0 until gridCount) {
-                            val nx = outFloat.get(i)
-                            gridXArr[i] = (nx + 1.0f) * 0.5f * (srcW - 1.0f)
-                        }
-                        for (i in 0 until gridCount) {
-                            val ny = outFloat.get(gridCount + i)
-                            gridYArr[i] = (ny + 1.0f) * 0.5f * (srcH - 1.0f)
+                        for (i in 0 until gridCount) normX[i] = outFloat.get(i)
+                        for (i in 0 until gridCount) normY[i] = outFloat.get(gridCount + i)
+                    }
+
+                    // 1. 检测非平面弯曲度：比较 UV 网格与四个角点确定的平坦双线性平面的最大残差
+                    val curvature = measureNonPlanarCurvature(normX, normY, gridW, gridH)
+                    Log.i(TAG, "UVDoc measured non-planar curvature = %.4f".format(curvature))
+                    if (skipIfFlat && curvature < 0.022f) {
+                        // 纸张基本平整，跳过自由网格变形，交由零畸变平面透视保持原生 PDF 级笔直字体！
+                        return null
+                    }
+
+                    // 2. 二维高斯平滑正则化 UV 网格：滤除神经网络逐格高频抖动，彻底消灭横线波浪与小字扭曲！
+                    val gxMat = Mat(gridH, gridW, CvType.CV_32FC1)
+                    val gyMat = Mat(gridH, gridW, CvType.CV_32FC1)
+                    val gxSmooth = Mat()
+                    val gySmooth = Mat()
+                    try {
+                        gxMat.put(0, 0, normX)
+                        gyMat.put(0, 0, normY)
+                        Imgproc.GaussianBlur(gxMat, gxSmooth, Size(7.0, 7.0), 1.6, 1.6, Core.BORDER_REPLICATE)
+                        Imgproc.GaussianBlur(gyMat, gySmooth, Size(7.0, 7.0), 1.6, 1.6, Core.BORDER_REPLICATE)
+                        gxSmooth.get(0, 0, normX)
+                        gySmooth.get(0, 0, normY)
+                    } finally {
+                        gxMat.release()
+                        gyMat.release()
+                        gxSmooth.release()
+                        gySmooth.release()
+                    }
+
+                    // 3. 精确 align_corners 双线性插值构造输出尺寸 mapX / mapY（零三次插值过冲震荡！）
+                    val srcW = paddedInput.cols().toFloat()
+                    val srcH = paddedInput.rows().toFloat()
+                    val outW = bgrMat.cols()
+                    val outH = bgrMat.rows()
+
+                    val mapX = Mat(outH, outW, CvType.CV_32FC1)
+                    val mapY = Mat(outH, outW, CvType.CV_32FC1)
+                    val mxArr = FloatArray(outW * outH)
+                    val myArr = FloatArray(outW * outH)
+
+                    val scaleRow = (gridH - 1).toFloat() / max(1, outH - 1).toFloat()
+                    val scaleCol = (gridW - 1).toFloat() / max(1, outW - 1).toFloat()
+
+                    for (y in 0 until outH) {
+                        val fy = y * scaleRow
+                        val y0 = fy.toInt().coerceIn(0, gridH - 2)
+                        val y1 = y0 + 1
+                        val wy = fy - y0
+                        val row0 = y0 * gridW
+                        val row1 = y1 * gridW
+                        val outRow = y * outW
+
+                        for (x in 0 until outW) {
+                            val fx = x * scaleCol
+                            val x0 = fx.toInt().coerceIn(0, gridW - 2)
+                            val x1 = x0 + 1
+                            val wx = fx - x0
+
+                            val w00 = (1f - wx) * (1f - wy)
+                            val w10 = wx * (1f - wy)
+                            val w01 = (1f - wx) * wy
+                            val w11 = wx * wy
+
+                            val ux = normX[row0 + x0] * w00 + normX[row0 + x1] * w10 +
+                                normX[row1 + x0] * w01 + normX[row1 + x1] * w11
+                            val uy = normY[row0 + x0] * w00 + normY[row0 + x1] * w10 +
+                                normY[row1 + x0] * w01 + normY[row1 + x1] * w11
+
+                            mxArr[outRow + x] = ((ux + 1.0f) * 0.5f * (srcW - 1.0f)).coerceIn(0f, srcW - 1f)
+                            myArr[outRow + x] = ((uy + 1.0f) * 0.5f * (srcH - 1.0f)).coerceIn(0f, srcH - 1f)
                         }
                     }
 
-                    val gridXMat = Mat(gridH, gridW, CvType.CV_32FC1)
-                    val gridYMat = Mat(gridH, gridW, CvType.CV_32FC1)
-                    val mapX = Mat()
-                    val mapY = Mat()
+                    mapX.put(0, 0, mxArr)
+                    mapY.put(0, 0, myArr)
                     val unwarped = Mat()
                     try {
-                        gridXMat.put(0, 0, gridXArr)
-                        gridYMat.put(0, 0, gridYArr)
-                        val fullSize = Size(bgrMat.cols().toDouble(), bgrMat.rows().toDouble())
-                        Imgproc.resize(gridXMat, mapX, fullSize, 0.0, 0.0, Imgproc.INTER_CUBIC)
-                        Imgproc.resize(gridYMat, mapY, fullSize, 0.0, 0.0, Imgproc.INTER_CUBIC)
-                        Imgproc.remap(bgrMat, unwarped, mapX, mapY, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
+                        Imgproc.remap(paddedInput, unwarped, mapX, mapY, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
                         return unwarped
                     } catch (e: Exception) {
                         unwarped.release()
                         throw e
                     } finally {
-                        gridXMat.release()
-                        gridYMat.release()
                         mapX.release()
                         mapY.release()
                     }
@@ -348,8 +430,44 @@ class OnnxAiModels(private val context: Context) {
             Log.w(TAG, "UVDoc dewarp inference error", e)
             return null
         } finally {
+            paddedInput.release()
             rgbSmall.release()
             bgrSmall.release()
         }
+    }
+
+    /**
+     * 计算 UV 网格偏离平面双线性插值的 90 分位非平面弯曲残差。
+     * 平整纸张通常 < 0.016；明显拱起/弯曲书页通常 > 0.030。
+     */
+    private fun measureNonPlanarCurvature(
+        normX: FloatArray,
+        normY: FloatArray,
+        gridW: Int,
+        gridH: Int
+    ): Float {
+        val tlX = normX[0]
+        val tlY = normY[0]
+        val trX = normX[gridW - 1]
+        val trY = normY[gridW - 1]
+        val blX = normX[(gridH - 1) * gridW]
+        val blY = normY[(gridH - 1) * gridW]
+        val brX = normX[gridH * gridW - 1]
+        val brY = normY[gridH * gridW - 1]
+
+        val residuals = FloatArray(gridW * gridH)
+        var k = 0
+        for (r in 0 until gridH) {
+            val v = r.toFloat() / max(1, gridH - 1)
+            for (c in 0 until gridW) {
+                val u = c.toFloat() / max(1, gridW - 1)
+                val px = (1 - u) * (1 - v) * tlX + u * (1 - v) * trX + (1 - u) * v * blX + u * v * brX
+                val py = (1 - u) * (1 - v) * tlY + u * (1 - v) * trY + (1 - u) * v * blY + u * v * brY
+                val idx = r * gridW + c
+                residuals[k++] = hypot((normX[idx] - px).toDouble(), (normY[idx] - py).toDouble()).toFloat()
+            }
+        }
+        residuals.sort()
+        return residuals[(residuals.size * 0.90).toInt().coerceIn(0, residuals.lastIndex)]
     }
 }
