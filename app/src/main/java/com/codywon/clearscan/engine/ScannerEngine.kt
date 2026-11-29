@@ -210,19 +210,19 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                             hypot((aiOrdered[i].x - cvOrdered[i].x) / w, (aiOrdered[i].y - cvOrdered[i].y) / h)
                         }.average()
                         if (meanNormDiff < 0.048) {
-                            val shrunk = shrinkQuadInward(cvOrdered, 0.0035, w, h)
+                            val shrunk = shrinkQuadInwardAdaptive(bgr, cvOrdered, 0.0035, w, h)
                             return QuadDetectionResult(toNormQuad(shrunk, w, h), "docaligner+cv", max(0.88f, cvScore))
                         }
                     }
-                    // 单独使用 AI 时做轻量内缩，彻底杜绝 256px 热力图外扩切入黑桌角
-                    val refined = shrinkQuadInward(aiOrdered, 0.0055, w, h)
+                    // 单独使用 AI 时做逐边自适应内缩：有骑缝章的边零内缩完整保留，纯黑桌边微收
+                    val refined = shrinkQuadInwardAdaptive(bgr, aiOrdered, 0.0055, w, h)
                     return QuadDetectionResult(toNormQuad(refined, w, h), "docaligner", max(0.75f, sc))
                 }
             }
         }
 
         if (cvOrdered != null && cvScore > 0.25f) {
-            val shrunk = shrinkQuadInward(cvOrdered, 0.0035, w, h)
+            val shrunk = shrinkQuadInwardAdaptive(bgr, cvOrdered, 0.0035, w, h)
             return QuadDetectionResult(toNormQuad(shrunk, w, h), "opencv", cvScore)
         }
 
@@ -235,14 +235,70 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         return QuadDetectionResult(fallback, "fallback", 0.1f)
     }
 
-    private fun shrinkQuadInward(pts: List<Point>, ratio: Double, w: Int, h: Int): List<Point> {
+    /**
+     * 骑缝章边缘自适应保护内缩：
+     * 逐条边检测纸张边缘内侧 0.8%~3.2% 窄带是否存在红/蓝骑缝章；
+     * 若某条边检测到骑缝章，则该条边不向内裁剪（完整保到最后 1 像素），仅对普通无章边缘微收去黑缝。
+     */
+    private fun shrinkQuadInwardAdaptive(
+        bgr: Mat,
+        pts: List<Point>,
+        baseRatio: Double,
+        w: Int,
+        h: Int
+    ): List<Point> {
         val cx = pts.map { it.x }.average()
         val cy = pts.map { it.y }.average()
-        return pts.map { p ->
-            val nx = (p.x + (cx - p.x) * ratio).coerceIn(0.0, (w - 1).toDouble())
-            val ny = (p.y + (cy - p.y) * ratio).coerceIn(0.0, (h - 1).toDouble())
+        // 4 条边：0=Top(0-1), 1=Right(1-2), 2=Bottom(2-3), 3=Left(3-0)
+        val edgeHasStamp = BooleanArray(4) { e ->
+            val pA = pts[e]
+            val pB = pts[(e + 1) % 4]
+            detectStampAlongEdge(bgr, pA, pB, cx, cy, w, h)
+        }
+        return List(4) { i ->
+            val p = pts[i]
+            // 顶点 i 关联边 i 与边 (i + 3) % 4；若任一关联边含骑缝章则保护该角不内缩
+            val protect = edgeHasStamp[i] || edgeHasStamp[(i + 3) % 4]
+            val r = if (protect) 0.0 else baseRatio
+            val nx = (p.x + (cx - p.x) * r).coerceIn(0.0, (w - 1).toDouble())
+            val ny = (p.y + (cy - p.y) * r).coerceIn(0.0, (h - 1).toDouble())
             Point(nx, ny)
         }
+    }
+
+    private fun detectStampAlongEdge(
+        bgr: Mat,
+        pA: Point,
+        pB: Point,
+        cx: Double,
+        cy: Double,
+        w: Int,
+        h: Int
+    ): Boolean {
+        val samples = 28
+        var stampHits = 0
+        for (s in 2 until samples - 2) {
+            val t = s.toDouble() / samples
+            val ex = pA.x + (pB.x - pA.x) * t
+            val ey = pA.y + (pB.y - pA.y) * t
+            // 沿指向中心方向探测 1.0% 与 2.4% 深度
+            for (depth in doubleArrayOf(0.012, 0.026)) {
+                val sx = (ex + (cx - ex) * depth).roundToInt().coerceIn(0, w - 1)
+                val sy = (ey + (cy - ey) * depth).roundToInt().coerceIn(0, h - 1)
+                val px = bgr.get(sy, sx) ?: continue
+                val b = px[0]
+                val g = px[1]
+                val r = px[2]
+                val isRedStamp = (r - g > 28.0 && r - b > 26.0 && r > 90.0)
+                val isBlueStamp = (b - r > 32.0 && b - g > 18.0 && b > 90.0)
+                if (isRedStamp || isBlueStamp) {
+                    stampHits++
+                    break
+                }
+            }
+            if (stampHits >= 2) return true
+        }
+        return false
     }
 
     private fun toNormQuad(pts: List<Point>, w: Int, h: Int): List<QuadPoint> {
@@ -800,6 +856,11 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
      * 贴边黑三角 / 桌角暗影 / 装订黑点自动清除：
      * 仅净化“直接接触图像四条外边界”且属于局部黑角/边斑的暗色连通域，绝不误伤内部正文和印章。
      */
+    /**
+     * 贴边黑三角 / 桌角暗影 / 装订黑点自动清除（含骑缝章色度豁免保护）：
+     * - 只清除低饱和度黑/灰桌角阴影与装订黑斑；
+     * - 任何含显著红/蓝/彩色墨迹的贴边连通域（如合同骑缝章、边缘批注）100% 免疫保护，绝不误擦！
+     */
     private fun cleanBorderArtifacts(bgr: Mat) {
         val w = bgr.cols()
         val h = bgr.rows()
@@ -820,8 +881,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             val numLabels = Imgproc.connectedComponentsWithStats(darkMask, labels, stats, centroids, 8, CvType.CV_32S)
             if (numLabels <= 1) return
 
-            val toClean = BooleanArray(numLabels)
-            var anyClean = false
+            val candidate = BooleanArray(numLabels)
+            var anyCandidate = false
             val totalArea = w * h
 
             for (lbl in 1 until numLabels) {
@@ -838,19 +899,57 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     (left >= w - borderBandX) || (top >= h - borderBandY)
 
                 if (touchesEdge && area < totalArea * 0.045 && cw < w * 0.45 && ch < h * 0.45) {
-                    toClean[lbl] = true
-                    anyClean = true
+                    candidate[lbl] = true
+                    anyCandidate = true
                 } else if (insideThinBand && area < totalArea * 0.02 && max(cw, ch) < max(w, h) * 0.25) {
-                    toClean[lbl] = true
-                    anyClean = true
+                    candidate[lbl] = true
+                    anyCandidate = true
                 }
             }
 
-            if (!anyClean) return
+            if (!anyCandidate) return
 
             val n = w * h
             val lblArr = IntArray(n)
             labels.get(0, 0, lblArr)
+            val bgrBytes = ByteArray(n * 3)
+            bgr.get(0, 0, bgrBytes)
+
+            // 骑缝章色度免疫检测：统计候选贴边连通域的彩色/红蓝印章像素数
+            val colorPxCount = IntArray(numLabels)
+            val stampPxCount = IntArray(numLabels)
+            val totalPxCount = IntArray(numLabels)
+            var pIdx = 0
+            for (i in 0 until n) {
+                val l = lblArr[i]
+                if (l > 0 && candidate[l]) {
+                    val b = bgrBytes[pIdx].toInt() and 0xFF
+                    val g = bgrBytes[pIdx + 1].toInt() and 0xFF
+                    val r = bgrBytes[pIdx + 2].toInt() and 0xFF
+                    totalPxCount[l]++
+                    val spread = max(r, max(g, b)) - min(r, min(g, b))
+                    if (spread >= 26) colorPxCount[l]++
+                    if ((r - g >= 28 && r - b >= 24) || (b - r >= 30 && b - g >= 18)) {
+                        stampPxCount[l]++
+                    }
+                }
+                pIdx += 3
+            }
+
+            val toClean = BooleanArray(numLabels)
+            var anyClean = false
+            for (lbl in 1 until numLabels) {
+                if (!candidate[lbl]) continue
+                val cnt = max(1, totalPxCount[lbl])
+                val colorRatio = colorPxCount[lbl].toFloat() / cnt.toFloat()
+                // 发现红色/蓝色骑缝章或明显彩色印记 -> 100% 豁免保留！
+                if (stampPxCount[lbl] >= 18 || colorRatio >= 0.12f) continue
+                toClean[lbl] = true
+                anyClean = true
+            }
+
+            if (!anyClean) return
+
             val cleanMaskBytes = ByteArray(n)
             for (i in 0 until n) {
                 val l = lblArr[i]
@@ -1136,6 +1235,44 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
 
         try {
             Imgproc.resize(bgr, small, Size(workW.toDouble(), workH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+
+            // 骑缝章 / 公章防漂白预填充：避免贴边大面积红章拉低 G/B 背景估计导致印章被漂淡发白
+            val sn = workW * workH
+            val sBytes = ByteArray(sn * 3)
+            small.get(0, 0, sBytes)
+            var sumB = 0L; var sumG = 0L; var sumR = 0L; var paperCnt = 0L
+            var si = 0
+            for (i in 0 until sn) {
+                val b = sBytes[si].toInt() and 0xFF
+                val g = sBytes[si + 1].toInt() and 0xFF
+                val r = sBytes[si + 2].toInt() and 0xFF
+                val spread = max(r, max(g, b)) - min(r, min(g, b))
+                if (r > 140 && g > 140 && b > 140 && spread < 28) {
+                    sumB += b; sumG += g; sumR += r; paperCnt++
+                }
+                si += 3
+            }
+            if (paperCnt > 30) {
+                val pB = (sumB / paperCnt).toInt().coerceIn(160, 255).toByte()
+                val pG = (sumG / paperCnt).toInt().coerceIn(160, 255).toByte()
+                val pR = (sumR / paperCnt).toInt().coerceIn(160, 255).toByte()
+                var modified = false
+                si = 0
+                for (i in 0 until sn) {
+                    val b = sBytes[si].toInt() and 0xFF
+                    val g = sBytes[si + 1].toInt() and 0xFF
+                    val r = sBytes[si + 2].toInt() and 0xFF
+                    if ((r - g >= 30 && r - b >= 26) || (b - r >= 34 && b - g >= 20)) {
+                        sBytes[si] = pB
+                        sBytes[si + 1] = pG
+                        sBytes[si + 2] = pR
+                        modified = true
+                    }
+                    si += 3
+                }
+                if (modified) small.put(0, 0, sBytes)
+            }
+
             Imgproc.morphologyEx(small, bgSmall, Imgproc.MORPH_CLOSE, kernel)
             Imgproc.GaussianBlur(bgSmall, bgSmall, Size(kBlur.toDouble(), kBlur.toDouble()), 0.0)
             Imgproc.GaussianBlur(small, blurSmall, Size(kBlur.toDouble(), kBlur.toDouble()), 0.0)

@@ -142,6 +142,7 @@ private fun ClearScanRoot(vm: MainViewModel = viewModel()) {
                 )
 
                 is AppRoute.Camera -> CameraScreen(
+                    aiModels = vm.aiModels,
                     onClose = { vm.navigateBack() },
                     onPickGallery = { launchGallery(route.appendToDocId) },
                     onCompleteCaptures = { files ->

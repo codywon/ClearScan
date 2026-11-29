@@ -1,8 +1,10 @@
 package com.codywon.clearscan.ui.screens
 
+import android.os.SystemClock
 import android.view.ViewGroup
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -16,6 +18,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +34,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FlashAuto
@@ -50,6 +54,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,10 +63,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -71,6 +79,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.codywon.clearscan.data.QuadPoint
+import com.codywon.clearscan.engine.LiveQuadState
+import com.codywon.clearscan.engine.OnnxAiModels
 import com.codywon.clearscan.engine.RealtimeQuadAnalyzer
 import com.codywon.clearscan.ui.components.FileBitmapImage
 import com.codywon.clearscan.ui.theme.EmeraldBright
@@ -78,9 +88,19 @@ import com.codywon.clearscan.ui.theme.EmeraldPrimary
 import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.max
 
+/**
+ * 全能扫描王级丝滑扫描相机：
+ * - DocAligner ONNX 实时 AI 自动锁边浮窗（精确 Center-Crop 坐标映射，全面屏 100% 紧贴纸边）
+ * - 自动稳定拍摄开关（稳住纸张 ~0.8s 自动震动快门，支持 2s 防连拍冷却）
+ * - 点击任意位置精准对焦 + 对焦圆环动效
+ * - 单页 / 连续多页速拍 + 闪光灯 + 网格线 + 相册直导
+ */
 @Composable
 fun CameraScreen(
+    aiModels: OnnxAiModels,
     onClose: () -> Unit,
     onPickGallery: () -> Unit,
     onCompleteCaptures: (List<File>) -> Unit
@@ -90,16 +110,23 @@ fun CameraScreen(
     val haptic = LocalHapticFeedback.current
 
     var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_AUTO) }
-    var showGrid by remember { mutableStateOf(true) }
+    var showGrid by remember { mutableStateOf(false) }
     var batchMode by remember { mutableStateOf(true) }
+    var autoCapture by remember { mutableStateOf(true) }
     var shutterFlash by remember { mutableStateOf(false) }
     var isCapturing by remember { mutableStateOf(false) }
-    var liveQuad by remember { mutableStateOf<List<QuadPoint>?>(null) }
+    var lastAutoShotMs by remember { mutableLongStateOf(0L) }
+    var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+
+    var liveState by remember {
+        mutableStateOf(LiveQuadState(null, 0, 0, 0f, false))
+    }
 
     val capturedFiles = remember { mutableStateListOf<File>() }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
     val imageCapture = remember {
         ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
@@ -117,6 +144,13 @@ fun CameraScreen(
         }
     }
 
+    LaunchedEffect(focusTapOffset) {
+        if (focusTapOffset != null) {
+            delay(850)
+            focusTapOffset = null
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             analysisExecutor.shutdown()
@@ -127,6 +161,7 @@ fun CameraScreen(
         if (isCapturing) return
         isCapturing = true
         shutterFlash = true
+        lastAutoShotMs = SystemClock.elapsedRealtime()
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
 
         val dir = File(context.cacheDir, "cam_captures").apply { mkdirs() }
@@ -155,14 +190,38 @@ fun CameraScreen(
         )
     }
 
+    // 开启「自动拍」时：文档稳定锁边满进度后自动触发拍摄（内置 2.4s 冷却，给用户翻页时间）
+    LaunchedEffect(liveState.isLocked, autoCapture, isCapturing) {
+        if (autoCapture && liveState.isLocked && !isCapturing) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastAutoShotMs > 2400L) {
+                takePhoto()
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // 全屏 CameraX 预览
+        // 全屏 CameraX 预览 + 点击对焦
         AndroidView(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        focusTapOffset = offset
+                        val pv = previewViewRef ?: return@detectTapGestures
+                        val cam = cameraRef ?: return@detectTapGestures
+                        val factory = pv.meteringPointFactory
+                        val pt = factory.createPoint(offset.x, offset.y)
+                        val action = FocusMeteringAction.Builder(pt)
+                            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                            .build()
+                        cam.cameraControl.startFocusAndMetering(action)
+                    }
+                },
             factory = { ctx ->
                 val previewView = PreviewView(ctx).apply {
                     layoutParams = ViewGroup.LayoutParams(
@@ -171,6 +230,7 @@ fun CameraScreen(
                     )
                     scaleType = PreviewView.ScaleType.FILL_CENTER
                 }
+                previewViewRef = previewView
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener({
                     val provider = cameraProviderFuture.get()
@@ -182,8 +242,8 @@ fun CameraScreen(
                         .build().also { ia ->
                             ia.setAnalyzer(
                                 analysisExecutor,
-                                RealtimeQuadAnalyzer { quad ->
-                                    liveQuad = quad
+                                RealtimeQuadAnalyzer(aiModels) { st ->
+                                    liveState = st
                                 }
                             )
                         }
@@ -197,7 +257,6 @@ fun CameraScreen(
                             analysis
                         )
                     } catch (_: Exception) {
-                        // 无后置相机时尝试任意可用镜头
                         try {
                             cameraRef = provider.bindToLifecycle(
                                 lifecycleOwner,
@@ -213,7 +272,7 @@ fun CameraScreen(
             }
         )
 
-        // 实时文档四边追踪框 + 九宫格辅助线
+        // 实时精准映射 AI 锁边浮窗 + 稳定锁定圆环 + 点击对焦框
         Canvas(modifier = Modifier.fillMaxSize()) {
             if (showGrid) {
                 val gridColor = Color.White.copy(alpha = 0.22f)
@@ -223,9 +282,17 @@ fun CameraScreen(
                 drawLine(gridColor, Offset(0f, size.height * 2f / 3f), Offset(size.width, size.height * 2f / 3f), 1.5f)
             }
 
-            val q = liveQuad
-            if (q != null && q.size == 4) {
-                val pts = q.map { Offset(it.x * size.width, it.y * size.height) }
+            val q = liveState.quad
+            if (q != null && q.size == 4 && liveState.frameWidth > 0 && liveState.frameHeight > 0) {
+                val pts = mapQuadFillCenter(
+                    quad = q,
+                    srcW = liveState.frameWidth.toFloat(),
+                    srcH = liveState.frameHeight.toFloat(),
+                    viewW = size.width,
+                    viewH = size.height
+                )
+
+                val lockedColor = if (liveState.isLocked) Color(0xFF34D399) else EmeraldBright
                 val path = Path().apply {
                     moveTo(pts[0].x, pts[0].y)
                     lineTo(pts[1].x, pts[1].y)
@@ -233,26 +300,52 @@ fun CameraScreen(
                     lineTo(pts[3].x, pts[3].y)
                     close()
                 }
-                drawPath(path, color = EmeraldBright.copy(alpha = 0.16f))
-                drawPath(path, color = EmeraldBright, style = Stroke(width = 6f))
+                // 半透明扫描浮窗填充 + 锐利锁边
+                drawPath(path, color = lockedColor.copy(alpha = if (liveState.isLocked) 0.24f else 0.14f))
+                drawPath(path, color = lockedColor, style = Stroke(width = if (liveState.isLocked) 7.5f else 5.5f))
+
+                // 四个发光圆点角标
                 pts.forEach { p ->
-                    drawCircle(color = EmeraldBright, radius = 12f, center = p)
-                    drawCircle(color = Color.White, radius = 6f, center = p)
+                    drawCircle(color = lockedColor, radius = 13f, center = p)
+                    drawCircle(color = Color.White, radius = 6.5f, center = p)
                 }
+
+                // 当开启自动拍且正在稳住锁边时，在文档中心绘制丝滑锁定进度环
+                if (autoCapture && liveState.stabilityProgress > 0.08f) {
+                    val cx = pts.map { it.x }.average().toFloat()
+                    val cy = pts.map { it.y }.average().toFloat()
+                    val r = 46f
+                    drawCircle(
+                        color = Color.Black.copy(alpha = 0.35f),
+                        radius = r,
+                        center = Offset(cx, cy)
+                    )
+                    drawArc(
+                        color = lockedColor,
+                        startAngle = -90f,
+                        sweepAngle = 360f * liveState.stabilityProgress,
+                        useCenter = false,
+                        topLeft = Offset(cx - r, cy - r),
+                        size = Size(r * 2f, r * 2f),
+                        style = Stroke(width = 7f, cap = StrokeCap.Round)
+                    )
+                }
+            }
+
+            // 点击对焦圆框
+            focusTapOffset?.let { tap ->
+                drawCircle(
+                    color = EmeraldBright,
+                    radius = 44f,
+                    center = tap,
+                    style = Stroke(width = 3.5f)
+                )
             }
         }
 
         // 拍照瞬闪反馈
-        AnimatedVisibility(
-            visible = shutterFlash,
-            enter = fadeIn(),
-            exit = fadeOut()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.White.copy(alpha = 0.45f))
-            )
+        AnimatedVisibility(visible = shutterFlash, enter = fadeIn(), exit = fadeOut()) {
+            Box(modifier = Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.45f)))
         }
 
         // 顶部极简透明工具条
@@ -260,7 +353,7 @@ fun CameraScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -288,7 +381,32 @@ fun CameraScreen(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                // 自动稳拍开关（对齐全能扫描王“自动拍”）
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (autoCapture) EmeraldPrimary else Color.Black.copy(alpha = 0.45f),
+                    modifier = Modifier.clickable { autoCapture = !autoCapture }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.AutoAwesome,
+                            contentDescription = "自动锁边拍摄",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = if (autoCapture) "自动拍" else "手动",
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
                 IconButton(
                     onClick = { showGrid = !showGrid },
                     modifier = Modifier
@@ -301,6 +419,7 @@ fun CameraScreen(
                         tint = Color.White
                     )
                 }
+
                 IconButton(
                     onClick = {
                         flashMode = when (flashMode) {
@@ -323,18 +442,25 @@ fun CameraScreen(
             }
         }
 
-        // 实时状态提示胶囊
+        // 实时智能锁边提示胶囊
+        val statusTip = when {
+            liveState.isLocked && autoCapture -> "已自动锁边，正在清晰拍摄…"
+            liveState.quad != null && autoCapture -> "已锁定文档边缘，请稳住手机自动拍"
+            liveState.quad != null -> "已锁定文档边缘，点击快门拍摄"
+            else -> "对准文档，AI 自动识别边缘（含骑缝章完整保留）"
+        }
         Surface(
             shape = RoundedCornerShape(999.dp),
-            color = Color.Black.copy(alpha = 0.52f),
+            color = if (liveState.quad != null) EmeraldPrimary.copy(alpha = 0.86f) else Color.Black.copy(alpha = 0.56f),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(bottom = 148.dp)
         ) {
             Text(
-                text = if (liveQuad != null) "已锁定文档边缘，请稳稳按下快门" else "对准文档，支持斜拍、阴影与曲面书页",
+                text = statusTip,
                 color = Color.White,
+                fontWeight = FontWeight.Medium,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
             )
         }
@@ -344,7 +470,7 @@ fun CameraScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.62f))
+                .background(Color.Black.copy(alpha = 0.64f))
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 20.dp)
         ) {
@@ -353,7 +479,6 @@ fun CameraScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // 左：相册导入
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
@@ -365,19 +490,17 @@ fun CameraScreen(
                     Text("相册", color = Color.White.copy(alpha = 0.85f))
                 }
 
-                // 中：精致双环快门键
                 Box(
                     modifier = Modifier
                         .size(76.dp)
                         .clip(CircleShape)
-                        .border(4.dp, Color.White, CircleShape)
+                        .border(4.dp, if (liveState.quad != null) EmeraldBright else Color.White, CircleShape)
                         .padding(6.dp)
                         .clip(CircleShape)
                         .background(if (isCapturing) EmeraldBright else Color.White)
                         .clickable(enabled = !isCapturing, onClick = ::takePhoto)
                 )
 
-                // 右：连拍缩略图 + 完成按钮
                 if (capturedFiles.isNotEmpty()) {
                     Button(
                         onClick = {
@@ -413,6 +536,29 @@ fun CameraScreen(
                 }
             }
         }
+    }
+}
+
+/**
+ * 将分析帧归一化四角精确映射到 PreviewView(FILL_CENTER) 的全屏坐标系，彻底消除全面屏比例偏移。
+ */
+private fun mapQuadFillCenter(
+    quad: List<QuadPoint>,
+    srcW: Float,
+    srcH: Float,
+    viewW: Float,
+    viewH: Float
+): List<Offset> {
+    val scale = max(viewW / srcW, viewH / srcH)
+    val drawnW = srcW * scale
+    val drawnH = srcH * scale
+    val offsetX = (viewW - drawnW) / 2f
+    val offsetY = (viewH - drawnH) / 2f
+    return quad.map { p ->
+        Offset(
+            x = offsetX + p.x * drawnW,
+            y = offsetY + p.y * drawnH
+        )
     }
 }
 
