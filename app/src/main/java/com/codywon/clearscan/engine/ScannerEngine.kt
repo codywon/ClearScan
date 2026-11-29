@@ -1596,13 +1596,167 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
 
-            // 2. 自动净化四边黑角/黑斑（骑缝章 100% 豁免保护），再按标准 A4 / 所选比例排版出成品
+            // 2. 自动净化四边黑角/黑斑（骑缝章 100% 豁免保护）+ 纸底孤立噪点/模糊灰斑净化，再按标准 A4 排版出成品
             cleanBorderArtifacts(coreOut)
+            cleanDocumentSpeckles(coreOut)
             val finalFramed = frameDocumentOutput(coreOut, opts.aspectMode)
             coreOut.release()
             return finalFramed
         } finally {
             norm.release()
+        }
+    }
+
+    /**
+     * 纸底孤立噪点 / 纸纤维黑点 / 低梯度模糊灰斑自动清除（精准保护句号、i 点、底部细账号与彩色印章）：
+     * - 用面积 >= 10px 且深暗的真实笔画作为文字锚点并轻度膨胀，紧邻文字的标点符号（.,i,j）100% 豁免；
+     * - 远离文字的孤立小黑点、以及既浅又无锐利梯度的模糊纸面污斑直接漂白为纯白 255；
+     * - 彩色 Logo / 公章 / 骑缝章按色度 100% 豁免保护。
+     */
+    private fun cleanDocumentSpeckles(bgr: Mat) {
+        val w = bgr.cols()
+        val h = bgr.rows()
+        val n = w * h
+        if (w < 200 || h < 200) return
+
+        val gray = Mat()
+        val darkMask = Mat()
+        val labels = Mat()
+        val stats = Mat()
+        val centroids = Mat()
+        val anchorMask = Mat.zeros(h, w, CvType.CV_8UC1)
+        val nearTextMask = Mat()
+        val gx = Mat()
+        val gy = Mat()
+        val gradMag = Mat()
+
+        try {
+            Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
+            Imgproc.threshold(gray, darkMask, 236.0, 255.0, Imgproc.THRESH_BINARY_INV)
+            val numLabels = Imgproc.connectedComponentsWithStats(darkMask, labels, stats, centroids, 8, CvType.CV_32S)
+            if (numLabels <= 1) return
+
+            val lblArr = IntArray(n)
+            labels.get(0, 0, lblArr)
+            val grayBytes = ByteArray(n)
+            gray.get(0, 0, grayBytes)
+            val bgrBytes = ByteArray(n * 3)
+            bgr.get(0, 0, bgrBytes)
+
+            Imgproc.Sobel(gray, gx, CvType.CV_32F, 1, 0, 3)
+            Imgproc.Sobel(gray, gy, CvType.CV_32F, 0, 1, 3)
+            Core.magnitude(gx, gy, gradMag)
+            val gradArr = FloatArray(n)
+            gradMag.get(0, 0, gradArr)
+
+            // 统计每个连通域的 minGray、sumGray、maxGrad、colorCount
+            val minG = IntArray(numLabels) { 255 }
+            val sumG = LongArray(numLabels)
+            val maxGrad = FloatArray(numLabels)
+            val colorCnt = IntArray(numLabels)
+            val pxCnt = IntArray(numLabels)
+
+            var pIdx = 0
+            for (i in 0 until n) {
+                val l = lblArr[i]
+                if (l > 0) {
+                    val gv = grayBytes[i].toInt() and 0xFF
+                    if (gv < minG[l]) minG[l] = gv
+                    sumG[l] += gv
+                    val gr = gradArr[i]
+                    if (gr > maxGrad[l]) maxGrad[l] = gr
+                    pxCnt[l]++
+                    val b = bgrBytes[pIdx].toInt() and 0xFF
+                    val g = bgrBytes[pIdx + 1].toInt() and 0xFF
+                    val r = bgrBytes[pIdx + 2].toInt() and 0xFF
+                    if (max(r, max(g, b)) - min(r, min(g, b)) >= 28) colorCnt[l]++
+                }
+                pIdx += 3
+            }
+
+            // 建立真实有效文字笔画锚点（供判断标点符号/i点是否在文字紧邻处）
+            val isAnchor = BooleanArray(numLabels)
+            for (l in 1 until numLabels) {
+                if (pxCnt[l] >= 10 && minG[l] < 175) isAnchor[l] = true
+            }
+            val anchorBytes = ByteArray(n)
+            for (i in 0 until n) {
+                val l = lblArr[i]
+                if (l > 0 && isAnchor[l]) anchorBytes[i] = 255.toByte()
+            }
+            anchorMask.put(0, 0, anchorBytes)
+            val rad = max(11, (w * 0.018).roundToInt() or 1)
+            val kNear = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(rad.toDouble(), rad.toDouble()))
+            try {
+                Imgproc.dilate(anchorMask, nearTextMask, kNear)
+            } finally {
+                kNear.release()
+            }
+            val nearBytes = ByteArray(n)
+            nearTextMask.get(0, 0, nearBytes)
+
+            val touchesNear = BooleanArray(numLabels)
+            for (i in 0 until n) {
+                val l = lblArr[i]
+                if (l > 0 && !touchesNear[l] && (nearBytes[i].toInt() and 0xFF) > 0) {
+                    touchesNear[l] = true
+                }
+            }
+
+            val toClean = BooleanArray(numLabels)
+            var anyClean = false
+            val maxSpeckleArea = max(65, (w * h * 0.00012).roundToInt())
+            val maxSpeckleDim = max(26, (w * 0.032).roundToInt())
+
+            for (l in 1 until numLabels) {
+                val area = pxCnt[l]
+                if (area <= 0 || area > w * h * 0.02) continue
+                // 彩色印章/Logo 100% 豁免保护
+                if (colorCnt[l].toFloat() / area.toFloat() >= 0.14f) continue
+
+                val cw = stats.get(l, Imgproc.CC_STAT_WIDTH)[0].toInt()
+                val ch = stats.get(l, Imgproc.CC_STAT_HEIGHT)[0].toInt()
+                val meanG = sumG[l].toFloat() / area.toFloat()
+                val near = touchesNear[l]
+
+                val isIsolatedSpeckle = !near && area <= maxSpeckleArea && max(cw, ch) <= maxSpeckleDim
+                val isBlurryGrayBlotch = minG[l] > 142 && meanG > 190f && maxGrad[l] < 92f
+                val isFaintIsolated = !near && meanG > 178f && minG[l] > 110
+
+                if (isIsolatedSpeckle || isBlurryGrayBlotch || isFaintIsolated) {
+                    toClean[l] = true
+                    anyClean = true
+                }
+            }
+
+            if (!anyClean) return
+
+            val cleanBytes = ByteArray(n)
+            for (i in 0 until n) {
+                val l = lblArr[i]
+                if (l > 0 && toClean[l]) cleanBytes[i] = 255.toByte()
+            }
+            val cleanMat = Mat(h, w, CvType.CV_8UC1)
+            val kDil = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
+            try {
+                cleanMat.put(0, 0, cleanBytes)
+                Imgproc.dilate(cleanMat, cleanMat, kDil)
+                bgr.setTo(Scalar(255.0, 255.0, 255.0), cleanMat)
+            } finally {
+                cleanMat.release()
+                kDil.release()
+            }
+        } finally {
+            gray.release()
+            darkMask.release()
+            labels.release()
+            stats.release()
+            centroids.release()
+            anchorMask.release()
+            nearTextMask.release()
+            gx.release()
+            gy.release()
+            gradMag.release()
         }
     }
 
@@ -1664,13 +1818,13 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             val bgBytes = ByteArray(n)
             lBgFull.get(0, 0, bgBytes)
 
-            // 2. 计算暗陷深度 dip 与滞后双门限文字保护区（3x3 膨胀保护 1px 细小字母边缘不断笔）
+            // 2. 计算暗陷深度 dip 与滞后双门限文字保护区（种子提高到 12.5 防止空白纸纹进保护区）
             val dipArr = FloatArray(n)
             val seedBytes = ByteArray(n)
             for (i in 0 until n) {
                 val dip = max(0f, (bgBytes[i].toInt() and 0xFF).toFloat() - (lRaw[i].toInt() and 0xFF).toFloat())
                 dipArr[i] = dip
-                if (dip >= 9.0f) seedBytes[i] = 255.toByte()
+                if (dip >= 12.5f) seedBytes[i] = 255.toByte()
             }
             seedMask.put(0, 0, seedBytes)
             val kZone = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
@@ -1682,7 +1836,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             val inkZoneBytes = ByteArray(n)
             inkZoneMask.get(0, 0, inkZoneBytes)
 
-            // 3. 估算局部行级墨迹峰值场 localMaxDip，自动识别偏淡浅灰行（如底部账号/浅灰标题）
+            // 3. 估算局部行级墨迹峰值场 localMaxDip，自动识别真实偏淡浅灰行（如底部账号/浅灰标题）
             dipMat.put(0, 0, dipArr)
             val kRowW = max(17, (lw * 0.04).roundToInt() or 1)
             val kRowH = max(7, (kRowW / 2) or 1)
@@ -1698,7 +1852,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             val localMaxArr = FloatArray(n)
             lMaxFull.get(0, 0, localMaxArr)
 
-            val baseDecay = if (preserveAllColor) 62.0 else 54.0
+            // 纤细正文校准：提高深黑正文 decay 至 64（消除笔画发粗感），且仅对真实浅灰文字行 (localMax in 24..88) 适度提浓，严禁放大空白纸纹！
+            val baseDecay = if (preserveAllColor) 70.0 else 64.0
             val faintBoostSpan = if (preserveAllColor) 22.0 else 28.0
             val boost = opts.stampBoost.coerceIn(0f, 1.5f)
 
@@ -1709,16 +1864,27 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 val bOff = (bytes[idx + 2].toInt() and 0xFF) - 128f
 
                 val dip = dipArr[i]
+                val lMax = localMaxArr[i]
                 val inInk = (inkZoneBytes[i].toInt() and 0xFF) > 0
-                val dead = if (inInk) 2.0f else 11.0f
+                val isTrueFaintRow = lMax in 24f..88f
+                // 空白区严守 13.5 死区防灰斑；正常黑字 5.2 保纤细边缘；真实浅灰行 3.2 防细号断笔
+                val dead = when {
+                    !inInk -> 13.5f
+                    isTrueFaintRow -> 3.2f
+                    else -> 5.2f
+                }
                 val effDip = max(0f, dip - dead)
 
-                val faintRatio = ((95f - localMaxArr[i]) / 65f).coerceIn(0f, 1f)
+                val faintRatio = if (isTrueFaintRow) {
+                    ((88f - lMax) / 60f).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
                 val decay = baseDecay - faintBoostSpan * faintRatio
                 val inkDark = (255.0 * (1.0 - exp(-effDip / decay))).toFloat()
-                val absDark = ((168f - lIn) * 1.45f).coerceIn(0f, 255f)
+                val absDark = ((165f - lIn) * 1.45f).coerceIn(0f, 255f)
                 var lOut = (255f - max(inkDark, absDark)).coerceIn(0f, 255f)
-                if (!inInk && lOut > 244f) lOut = 255f
+                if (!inInk && lOut > 240f) lOut = 255f
 
                 val bgFade = ((lOut - 232f) / 18f).coerceIn(0f, 1f)
                 val chroma = hypot(aOff.toDouble(), bOff.toDouble()).toFloat()
