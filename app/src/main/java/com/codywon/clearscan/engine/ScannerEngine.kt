@@ -517,7 +517,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     fun processFullPipeline(
         origBitmap: Bitmap,
         quadNorm: List<QuadPoint>,
-        opts: EnhanceOptions
+        opts: EnhanceOptions,
+        allowUvDoc: Boolean = true
     ): ScanPipelineResult {
         val t0 = SystemClock.elapsedRealtime()
         val origBgr = bitmapToBgrMat(origBitmap)
@@ -528,8 +529,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
 
         try {
             var dewarpEngine = "none"
-            if (opts.dewarp) {
-                // 直接对带桌面背景的原图运行平滑正则化 UVDoc（平纸自动返回 null，走零畸变平面透视！）
+            if (opts.dewarp && allowUvDoc) {
+                // 仅在透视单应测得真实 3D 强弯曲（如拱起厚书页）且网格健康时启用 UVDoc；
+                // 单页平纸/微弯文档自动返回 null，严格走零畸变 DocAligner+OpenCV 透视拉直 + 全局光滑文本行拉直！
                 val uvOut = aiModels.dewarpBgr(origBgr, hasBackground = true, skipIfFlat = true)
                 if (uvOut != null) {
                     warped = uvOut

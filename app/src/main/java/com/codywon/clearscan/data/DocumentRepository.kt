@@ -190,7 +190,12 @@ class DocumentRepository(
         val targetOpts = newOptions ?: page.options
         val targetSource = newDetectSource ?: if (newQuad != null) "manual" else page.detectSource
 
-        val result = engine.processFullPipeline(origBmp, targetQuad, targetOpts)
+        val result = engine.processFullPipeline(
+            origBitmap = origBmp,
+            quadNorm = targetQuad,
+            opts = targetOpts,
+            allowUvDoc = (targetSource != "manual")
+        )
         origBmp.recycle()
 
         try {

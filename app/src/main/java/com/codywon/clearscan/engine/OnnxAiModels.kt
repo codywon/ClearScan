@@ -12,6 +12,8 @@ import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfPoint
+import org.opencv.core.MatOfPoint2f
+import org.opencv.core.Point
 import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
@@ -336,11 +338,12 @@ class OnnxAiModels(private val context: Context) {
                         for (i in 0 until gridCount) normY[i] = outFloat.get(gridCount + i)
                     }
 
-                    // 1. 检测非平面弯曲度：比较 UV 网格与四个角点确定的平坦双线性平面的最大残差
+                    // 1. 用精确透视单应矩阵（而非双线性平面）检测真实 3D 非平面弯曲度：
+                    //    斜拍 20°~40° 的完全平纸透视单应残差接近 0，彻底消灭平纸误触发 UVDoc 导致的左上角捏斜与发虚！
                     val curvature = measureNonPlanarCurvature(normX, normY, gridW, gridH)
-                    Log.i(TAG, "UVDoc measured non-planar curvature = %.4f".format(curvature))
-                    if (skipIfFlat && curvature < 0.032f) {
-                        // 纸张基本平整或仅轻微弯曲，跳过自由神经网络网格变形，交由零畸变 A4 透视 + 全局光滑文本行曲面处理！
+                    Log.i(TAG, "UVDoc measured projective 3D curvature = %.4f".format(curvature))
+                    if (skipIfFlat && curvature < 0.048f) {
+                        // 单页平整或微弯纸张跳过自由神经网络网格，走零畸变 DocAligner+OpenCV 透视拉直 + 全局 2D 光滑文本行展平！
                         return null
                     }
 
@@ -439,8 +442,10 @@ class OnnxAiModels(private val context: Context) {
     }
 
     /**
-     * 计算 UV 网格偏离平面双线性插值的 90 分位非平面弯曲残差。
-     * 平整纸张通常 < 0.016；明显拱起/弯曲书页通常 > 0.030。
+     * 基于精确透视单应矩阵（Projective Homography）计算 UV 网格的真实 3D 非平面弯曲残差（90 分位）：
+     * - 任何手持斜拍角度（即使 35° 梯形）的平纸，其透视单应残差理论上为 0（实测 < 0.018）；
+     * - 只有真正拱起/卷曲的 3D 书页或褶皱纸，透视单应残差才会 > 0.048。
+     * 同时取外角与内缩 2 格角点单应的较小值，避免神经网络边缘 1~2 格抖动引发误判。
      */
     private fun measureNonPlanarCurvature(
         normX: FloatArray,
@@ -448,34 +453,76 @@ class OnnxAiModels(private val context: Context) {
         gridW: Int,
         gridH: Int
     ): Float {
-        val tlX = normX[0]
-        val tlY = normY[0]
-        val trX = normX[gridW - 1]
-        val trY = normY[gridW - 1]
-        val blX = normX[(gridH - 1) * gridW]
-        val blY = normY[(gridH - 1) * gridW]
-        val brX = normX[gridH * gridW - 1]
-        val brY = normY[gridH * gridW - 1]
-
-        val residuals = FloatArray(gridW * gridH)
-        var k = 0
-        for (r in 0 until gridH) {
-            val v = r.toFloat() / max(1, gridH - 1)
-            for (c in 0 until gridW) {
-                val u = c.toFloat() / max(1, gridW - 1)
-                val px = (1 - u) * (1 - v) * tlX + u * (1 - v) * trX + (1 - u) * v * blX + u * v * brX
-                val py = (1 - u) * (1 - v) * tlY + u * (1 - v) * trY + (1 - u) * v * blY + u * v * brY
-                val idx = r * gridW + c
-                residuals[k++] = hypot((normX[idx] - px).toDouble(), (normY[idx] - py).toDouble()).toFloat()
-            }
+        val outer = evalHomographyResidualP90(normX, normY, gridW, gridH, inset = 0)
+        val inner = if (gridW >= 8 && gridH >= 8) {
+            evalHomographyResidualP90(normX, normY, gridW, gridH, inset = 2)
+        } else {
+            outer
         }
-        residuals.sort()
-        return residuals[(residuals.size * 0.90).toInt().coerceIn(0, residuals.lastIndex)]
+        return min(outer, inner)
+    }
+
+    private fun evalHomographyResidualP90(
+        normX: FloatArray,
+        normY: FloatArray,
+        gridW: Int,
+        gridH: Int,
+        inset: Int
+    ): Float {
+        val c0 = inset
+        val c1 = gridW - 1 - inset
+        val r0 = inset
+        val r1 = gridH - 1 - inset
+        val u0 = (c0.toDouble() / max(1, gridW - 1)) * 2.0 - 1.0
+        val u1 = (c1.toDouble() / max(1, gridW - 1)) * 2.0 - 1.0
+        val v0 = (r0.toDouble() / max(1, gridH - 1)) * 2.0 - 1.0
+        val v1 = (r1.toDouble() / max(1, gridH - 1)) * 2.0 - 1.0
+
+        val src = MatOfPoint2f(
+            Point(u0, v0),
+            Point(u1, v0),
+            Point(u1, v1),
+            Point(u0, v1)
+        )
+        val tlIdx = r0 * gridW + c0
+        val trIdx = r0 * gridW + c1
+        val brIdx = r1 * gridW + c1
+        val blIdx = r1 * gridW + c0
+        val dst = MatOfPoint2f(
+            Point(normX[tlIdx].toDouble(), normY[tlIdx].toDouble()),
+            Point(normX[trIdx].toDouble(), normY[trIdx].toDouble()),
+            Point(normX[brIdx].toDouble(), normY[brIdx].toDouble()),
+            Point(normX[blIdx].toDouble(), normY[blIdx].toDouble())
+        )
+        val hMat = Imgproc.getPerspectiveTransform(src, dst)
+        try {
+            val h = DoubleArray(9)
+            hMat.get(0, 0, h)
+            val residuals = FloatArray(gridW * gridH)
+            var k = 0
+            for (r in 0 until gridH) {
+                val v = (r.toDouble() / max(1, gridH - 1)) * 2.0 - 1.0
+                for (c in 0 until gridW) {
+                    val u = (c.toDouble() / max(1, gridW - 1)) * 2.0 - 1.0
+                    val den = h[6] * u + h[7] * v + h[8]
+                    val px = if (abs(den) > 1e-6) (h[0] * u + h[1] * v + h[2]) / den else 0.0
+                    val py = if (abs(den) > 1e-6) (h[3] * u + h[4] * v + h[5]) / den else 0.0
+                    val idx = r * gridW + c
+                    residuals[k++] = hypot(normX[idx].toDouble() - px, normY[idx].toDouble() - py).toFloat()
+                }
+            }
+            residuals.sort()
+            return residuals[(residuals.size * 0.90).toInt().coerceIn(0, residuals.lastIndex)]
+        } finally {
+            src.release()
+            dst.release()
+            hMat.release()
+        }
     }
 
     /**
-     * 校验平滑后的 UV 网格局部雅可比行列式与步长一致性：
-     * 防止神经网络在半页空白或低对比度纸张上输出局部拉伸/压扁/折叠网格。
+     * 校验平滑后的 UV 网格局部雅可比行列式、角部步长一致性与局部错切：
+     * 防止神经网络在半页空白或低对比度纸张上输出局部捏扁/拉伸/斜歪/折叠网格。
      */
     private fun isUvGridGeometricallyHealthy(
         normX: FloatArray,
@@ -511,13 +558,13 @@ class OnnxAiModels(private val context: Context) {
                 val jac = duxDx * duyDy - duxDy * duyDx
                 if (jac <= 0f) return false // 出现网格折叠，立即拒用！
                 totalCells++
-                val stretchBad = duxDx < medDx * 0.45f || duxDx > medDx * 1.85f ||
-                    duyDy < medDy * 0.45f || duyDy > medDy * 1.85f
-                val shearBad = kotlin.math.abs(duyDx) > medDx * 0.48f ||
-                    kotlin.math.abs(duxDy) > medDy * 0.48f
+                val stretchBad = duxDx < medDx * 0.58f || duxDx > medDx * 1.55f ||
+                    duyDy < medDy * 0.58f || duyDy > medDy * 1.55f
+                val shearBad = abs(duyDx) > medDx * 0.30f ||
+                    abs(duxDy) > medDy * 0.30f
                 if (stretchBad || shearBad) badCells++
             }
         }
-        return totalCells > 0 && badCells.toFloat() / totalCells.toFloat() <= 0.04f
+        return totalCells > 0 && badCells.toFloat() / totalCells.toFloat() <= 0.03f
     }
 }
