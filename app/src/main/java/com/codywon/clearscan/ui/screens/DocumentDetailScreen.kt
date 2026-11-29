@@ -1,5 +1,8 @@
 package com.codywon.clearscan.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -7,7 +10,6 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,11 +24,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -35,9 +39,11 @@ import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Share
@@ -79,10 +85,14 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.codywon.clearscan.data.AspectMode
 import com.codywon.clearscan.data.DocumentGroup
 import com.codywon.clearscan.data.DocumentRepository
@@ -125,6 +135,8 @@ fun DocumentDetailScreen(
 
     val currentPage: ScanPage = pages[pagerState.currentPage.coerceIn(0, pages.lastIndex)]
     var holdingOriginal by remember { mutableStateOf(false) }
+    var showFullscreen by remember { mutableStateOf(false) }
+    var stageZoomed by remember { mutableStateOf(false) }
     var showTuneSheet by remember { mutableStateOf(false) }
     var showShareSheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -195,6 +207,7 @@ fun DocumentDetailScreen(
             ) {
                 HorizontalPager(
                     state = pagerState,
+                    userScrollEnabled = !stageZoomed,
                     modifier = Modifier.fillMaxSize()
                 ) { idx ->
                     val page = pages[idx]
@@ -208,7 +221,11 @@ fun DocumentDetailScreen(
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             }
                             holdingOriginal = holding
-                        }
+                        },
+                        onZoomStateChange = { zoomed ->
+                            if (idx == pagerState.currentPage) stageZoomed = zoomed
+                        },
+                        onSingleTap = { showFullscreen = true }
                     )
                 }
 
@@ -272,13 +289,13 @@ fun DocumentDetailScreen(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                Icons.AutoMirrored.Rounded.CompareArrows,
+                                Icons.Rounded.Fullscreen,
                                 contentDescription = null,
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(15.dp),
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "长按画面对比原图 · 双指缩放",
+                                text = "轻点全屏缩放 · 长按对比原图",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -468,6 +485,18 @@ fun DocumentDetailScreen(
         )
     }
 
+    if (showFullscreen) {
+        FullscreenDocumentDialog(
+            pages = pages,
+            initialPage = pagerState.currentPage,
+            repository = repository,
+            onPageChanged = { newIdx ->
+                scope.launch { pagerState.scrollToPage(newIdx) }
+            },
+            onDismiss = { showFullscreen = false }
+        )
+    }
+
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
@@ -494,18 +523,28 @@ private fun ZoomableComparePageView(
     processedFile: java.io.File,
     cacheKey: Long,
     showOriginal: Boolean,
-    onHoldOriginalChange: (Boolean) -> Unit
+    onHoldOriginalChange: (Boolean) -> Unit,
+    onZoomStateChange: (Boolean) -> Unit = {},
+    onSingleTap: () -> Unit = {}
 ) {
     var scale by remember(processedFile.absolutePath, cacheKey) { mutableFloatStateOf(1f) }
     var offset by remember(processedFile.absolutePath, cacheKey) { mutableStateOf(Offset.Zero) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+
+    LaunchedEffect(scale) {
+        onZoomStateChange(scale > 1.02f)
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onSizeChanged { boxSize = it }
             .padding(horizontal = 14.dp, vertical = 12.dp)
-            .pointerInput(processedFile.absolutePath) {
+            .pointerInput(processedFile.absolutePath, cacheKey) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    var maxMove = 0f
                     var zoomed = false
                     var holdTriggered = false
                     val downTime = System.currentTimeMillis()
@@ -513,7 +552,16 @@ private fun ZoomableComparePageView(
                         val event = awaitPointerEvent()
                         val pressedCount = event.changes.count { it.pressed }
                         if (pressedCount == 0) {
-                            if (holdTriggered) onHoldOriginalChange(false)
+                            if (holdTriggered) {
+                                onHoldOriginalChange(false)
+                            } else if (!zoomed && maxMove < 18f && System.currentTimeMillis() - downTime < 250L) {
+                                if (scale > 1.02f) {
+                                    scale = 1f
+                                    offset = Offset.Zero
+                                } else {
+                                    onSingleTap()
+                                }
+                            }
                             break
                         }
                         if (pressedCount >= 2) {
@@ -524,19 +572,23 @@ private fun ZoomableComparePageView(
                             }
                             val zoomChange = event.calculateZoom()
                             val panChange = event.calculatePan()
-                            val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
+                            val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
                             scale = nextScale
-                            offset = if (nextScale > 1.02f) offset + panChange else Offset.Zero
+                            offset = clampPanOffset(offset + panChange, nextScale, boxSize)
                             event.changes.forEach { it.consume() }
-                        } else if (!zoomed && scale > 1.02f) {
-                            val pan = event.calculatePan()
-                            if (pan.getDistance() > 2f) {
-                                offset += pan
-                                event.changes.forEach { it.consume() }
+                        } else {
+                            val pos = event.changes.first().position
+                            maxMove = kotlin.math.max(maxMove, (pos - downPos).getDistance())
+                            if (!zoomed && scale > 1.02f) {
+                                val pan = event.calculatePan()
+                                if (pan.getDistance() > 2f) {
+                                    offset = clampPanOffset(offset + pan, scale, boxSize)
+                                    event.changes.forEach { it.consume() }
+                                }
+                            } else if (!zoomed && !holdTriggered && maxMove < 16f && System.currentTimeMillis() - downTime > 280L) {
+                                holdTriggered = true
+                                onHoldOriginalChange(true)
                             }
-                        } else if (!zoomed && !holdTriggered && System.currentTimeMillis() - downTime > 260L) {
-                            holdTriggered = true
-                            onHoldOriginalChange(true)
                         }
                     }
                 }
@@ -559,9 +611,294 @@ private fun ZoomableComparePageView(
                 cacheKey = cacheKey,
                 contentDescription = if (showOriginal) "扫描前原图" else "超清扫描成片",
                 contentScale = ContentScale.Fit,
-                maxDim = 2000
+                maxDim = 2200
             )
         }
+    }
+}
+
+private fun clampPanOffset(raw: Offset, scale: Float, container: IntSize): Offset {
+    if (scale <= 1.02f || container.width == 0 || container.height == 0) return Offset.Zero
+    val maxX = container.width * (scale - 1f) * 0.55f
+    val maxY = container.height * (scale - 1f) * 0.55f
+    return Offset(
+        x = raw.x.coerceIn(-maxX, maxX),
+        y = raw.y.coerceIn(-maxY, maxY)
+    )
+}
+
+/**
+ * 沉浸式全屏看图器：
+ * - 纯黑背景全屏展示，2800px 超清解码
+ * - 丝滑 1x ~ 5x 双指捏合缩放 + 单指拖拽平移 + 双击 2.5x 放大/复位
+ * - 未放大时支持多页左右滑切；长按或点击右上角胶囊可对比未增强原图
+ */
+@Composable
+private fun FullscreenDocumentDialog(
+    pages: List<ScanPage>,
+    initialPage: Int,
+    repository: DocumentRepository,
+    onPageChanged: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val fsPagerState = rememberPagerState(
+        initialPage = initialPage.coerceIn(0, pages.lastIndex),
+        pageCount = { pages.size }
+    )
+    var showChrome by remember { mutableStateOf(true) }
+    var showOriginal by remember { mutableStateOf(false) }
+    var currentScale by remember { mutableFloatStateOf(1f) }
+    var resetSignal by remember { mutableStateOf(0) }
+    val haptic = LocalHapticFeedback.current
+
+    LaunchedEffect(fsPagerState.currentPage) {
+        currentScale = 1f
+        showOriginal = false
+        onPageChanged(fsPagerState.currentPage)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        ) {
+            HorizontalPager(
+                state = fsPagerState,
+                userScrollEnabled = currentScale <= 1.02f,
+                modifier = Modifier.fillMaxSize()
+            ) { idx ->
+                val page = pages[idx]
+                FullscreenZoomablePage(
+                    warpedFile = repository.warpedFile(page.id),
+                    processedFile = repository.processedFile(page.id),
+                    cacheKey = page.updatedAt,
+                    showOriginal = showOriginal && idx == fsPagerState.currentPage,
+                    resetSignal = if (idx == fsPagerState.currentPage) resetSignal else 0,
+                    onScaleChange = { s ->
+                        if (idx == fsPagerState.currentPage) currentScale = s
+                    },
+                    onHoldOriginalChange = { holding ->
+                        if (holding && !showOriginal) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                        showOriginal = holding
+                    },
+                    onSingleTap = { showChrome = !showChrome }
+                )
+            }
+
+            // 顶部极简沉浸栏（轻点画面可自由隐藏/显示）
+            AnimatedVisibility(
+                visible = showChrome,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.TopCenter)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "退出全屏", tint = Color.White)
+                    }
+
+                    Text(
+                        text = "${fsPagerState.currentPage + 1} / ${pages.size}",
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (currentScale > 1.05f) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = EmeraldPrimary,
+                                modifier = Modifier.clickable { resetSignal++ }
+                            ) {
+                                Text(
+                                    text = "${String.format("%.1f", currentScale)}× 复位",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (showOriginal) EmeraldPrimary else Color.White.copy(alpha = 0.16f),
+                            modifier = Modifier.clickable { showOriginal = !showOriginal }
+                        ) {
+                            Text(
+                                text = if (showOriginal) "看成片" else "对比原图",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 底部提示胶囊
+            AnimatedVisibility(
+                visible = showChrome,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 18.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color.Black.copy(alpha = 0.6f)
+                ) {
+                    Text(
+                        text = if (showOriginal) "当前为未增强原图" else "双指自由缩放 · 双击放大/复位 · 长按对比原图",
+                        color = Color.White.copy(alpha = 0.9f),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FullscreenZoomablePage(
+    warpedFile: java.io.File,
+    processedFile: java.io.File,
+    cacheKey: Long,
+    showOriginal: Boolean,
+    resetSignal: Int,
+    onScaleChange: (Float) -> Unit,
+    onHoldOriginalChange: (Boolean) -> Unit,
+    onSingleTap: () -> Unit
+) {
+    var scale by remember(processedFile.absolutePath, cacheKey) { mutableFloatStateOf(1f) }
+    var offset by remember(processedFile.absolutePath, cacheKey) { mutableStateOf(Offset.Zero) }
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var lastTapTime by remember { mutableStateOf(0L) }
+
+    LaunchedEffect(resetSignal) {
+        if (resetSignal > 0) {
+            scale = 1f
+            offset = Offset.Zero
+            onScaleChange(1f)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { boxSize = it }
+            .pointerInput(processedFile.absolutePath, cacheKey) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    var maxMove = 0f
+                    var multiTouch = false
+                    var holdTriggered = false
+                    val downTime = System.currentTimeMillis()
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount == 0) {
+                            if (holdTriggered) {
+                                onHoldOriginalChange(false)
+                            } else if (!multiTouch && maxMove < 18f && System.currentTimeMillis() - downTime < 240L) {
+                                val now = System.currentTimeMillis()
+                                if (now - lastTapTime < 280L) {
+                                    // 双击快速在 1x 与 2.5x 间丝滑切换
+                                    lastTapTime = 0L
+                                    if (scale > 1.25f) {
+                                        scale = 1f
+                                        offset = Offset.Zero
+                                    } else {
+                                        scale = 2.5f
+                                        val cx = boxSize.width / 2f
+                                        val cy = boxSize.height / 2f
+                                        offset = clampPanOffset(
+                                            Offset((cx - downPos.x) * 1.5f, (cy - downPos.y) * 1.5f),
+                                            scale,
+                                            boxSize
+                                        )
+                                    }
+                                    onScaleChange(scale)
+                                } else {
+                                    lastTapTime = now
+                                    onSingleTap()
+                                }
+                            }
+                            break
+                        }
+                        if (pressedCount >= 2) {
+                            multiTouch = true
+                            if (holdTriggered) {
+                                holdTriggered = false
+                                onHoldOriginalChange(false)
+                            }
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
+                            scale = nextScale
+                            offset = clampPanOffset(offset + panChange, nextScale, boxSize)
+                            onScaleChange(nextScale)
+                            event.changes.forEach { it.consume() }
+                        } else {
+                            val pos = event.changes.first().position
+                            maxMove = kotlin.math.max(maxMove, (pos - downPos).getDistance())
+                            if (!multiTouch && scale > 1.02f) {
+                                val pan = event.calculatePan()
+                                if (pan.getDistance() > 2f) {
+                                    offset = clampPanOffset(offset + pan, scale, boxSize)
+                                    event.changes.forEach { it.consume() }
+                                }
+                            } else if (!multiTouch && !holdTriggered && maxMove < 16f && System.currentTimeMillis() - downTime > 320L) {
+                                holdTriggered = true
+                                onHoldOriginalChange(true)
+                            }
+                        }
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        FileBitmapImage(
+            file = if (showOriginal) warpedFile else processedFile,
+            cacheKey = cacheKey,
+            contentDescription = if (showOriginal) "未增强原图全屏预览" else "超清扫描成片全屏预览",
+            contentScale = ContentScale.Fit,
+            maxDim = 2800,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
+                    translationY = offset.y
+                }
+        )
     }
 }
 
