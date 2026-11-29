@@ -265,15 +265,11 @@ class OnnxAiModels(private val context: Context) {
         val inH = 712
 
         val paddedInput = Mat()
-        val padX: Int
-        val padY: Int
         if (hasBackground) {
             bgrMat.copyTo(paddedInput)
-            padX = 0
-            padY = 0
         } else {
-            padX = (bgrMat.cols() * 0.10f).toInt().coerceAtLeast(24)
-            padY = (bgrMat.rows() * 0.10f).toInt().coerceAtLeast(24)
+            val padX = (bgrMat.cols() * 0.10f).toInt().coerceAtLeast(24)
+            val padY = (bgrMat.rows() * 0.10f).toInt().coerceAtLeast(24)
             Core.copyMakeBorder(
                 bgrMat,
                 paddedInput,
