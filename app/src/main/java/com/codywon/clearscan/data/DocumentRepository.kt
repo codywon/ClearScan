@@ -300,6 +300,18 @@ class DocumentRepository(
         saveLocked()
     }
 
+    fun deleteDocuments(docIds: Set<String>): Int = synchronized(lock) {
+        if (docIds.isEmpty()) return@synchronized 0
+        val toRemove = documents.filter { it.id in docIds }
+        if (toRemove.isEmpty()) return@synchronized 0
+        toRemove.forEach { doc ->
+            doc.pages.forEach { pageDir(it.id).deleteRecursively() }
+        }
+        documents.removeAll { it.id in docIds }
+        saveLocked()
+        toRemove.size
+    }
+
     private fun saveBitmapJpeg(bitmap: Bitmap, dest: File, quality: Int) {
         dest.parentFile?.mkdirs()
         FileOutputStream(dest).use { out ->

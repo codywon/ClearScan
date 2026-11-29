@@ -136,6 +136,7 @@ private fun ClearScanRoot(vm: MainViewModel = viewModel()) {
                     onPickGallery = { launchGallery(null) },
                     onRenameDocument = vm::renameDocument,
                     onDeleteDocument = vm::deleteDocument,
+                    onDeleteDocuments = vm::deleteDocuments,
                     onExportPdf = { doc, title, layout, quality, action ->
                         vm.exportAndActionPdf(context, doc, title, layout, quality, action)
                     },

@@ -299,6 +299,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deleteDocuments(docIds: Set<String>) {
+        val deleted = repository.deleteDocuments(docIds)
+        if (deleted > 0) {
+            _uiState.update {
+                it.copy(
+                    documents = repository.listDocuments(),
+                    route = AppRoute.Library,
+                    toastMessage = "已批量删除 $deleted 份文档"
+                )
+            }
+        }
+    }
+
     fun exportAndActionPng(
         context: Context,
         doc: DocumentGroup,

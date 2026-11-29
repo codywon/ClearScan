@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -43,10 +44,7 @@ import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.GridOff
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -75,7 +73,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.codywon.clearscan.data.QuadPoint
@@ -348,191 +348,277 @@ fun CameraScreen(
             Box(modifier = Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.45f)))
         }
 
-        // 顶部极简透明工具条
+        // 顶部等高极简工具条（全控件统一 40.dp 高度，留白充裕，任意窄屏零拥挤零重叠）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            IconButton(
-                onClick = {
-                    capturedFiles.forEach { it.delete() }
-                    capturedFiles.clear()
-                    onClose()
-                },
+            Box(
                 modifier = Modifier
+                    .size(40.dp)
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.45f))
+                    .background(Color.Black.copy(alpha = 0.50f))
+                    .clickable {
+                        capturedFiles.forEach { it.delete() }
+                        capturedFiles.clear()
+                        onClose()
+                    },
+                contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Close, contentDescription = "关闭相机", tint = Color.White)
+                Icon(
+                    Icons.Rounded.Close,
+                    contentDescription = "关闭相机",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
             }
 
-            // 单页 / 连续多页切换胶囊
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = Color.Black.copy(alpha = 0.55f)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(modifier = Modifier.padding(3.dp)) {
-                    ModePill("单页", selected = !batchMode) { batchMode = false }
-                    ModePill("连续多页", selected = batchMode) { batchMode = true }
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                // 自动稳拍开关（对齐全能扫描王“自动拍”）
+                // 自动稳拍开关（等高 40.dp 胶囊）
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = if (autoCapture) EmeraldPrimary else Color.Black.copy(alpha = 0.45f),
-                    modifier = Modifier.clickable { autoCapture = !autoCapture }
+                    color = if (autoCapture) EmeraldPrimary else Color.Black.copy(alpha = 0.50f),
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { autoCapture = !autoCapture }
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Icon(
                             Icons.Rounded.AutoAwesome,
                             contentDescription = "自动锁边拍摄",
                             tint = Color.White,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = if (autoCapture) "自动拍" else "手动",
+                            text = if (autoCapture) "自动拍" else "手动拍",
                             color = Color.White,
-                            fontWeight = FontWeight.SemiBold
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
 
-                IconButton(
-                    onClick = { showGrid = !showGrid },
+                Box(
                     modifier = Modifier
+                        .size(40.dp)
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.45f))
+                        .background(if (showGrid) EmeraldPrimary else Color.Black.copy(alpha = 0.50f))
+                        .clickable { showGrid = !showGrid },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         if (showGrid) Icons.Rounded.GridOn else Icons.Rounded.GridOff,
                         contentDescription = "网格参考线",
-                        tint = Color.White
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
-                IconButton(
-                    onClick = {
-                        flashMode = when (flashMode) {
-                            ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
-                            ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_OFF
-                            else -> ImageCapture.FLASH_MODE_AUTO
-                        }
-                    },
+                Box(
                     modifier = Modifier
+                        .size(40.dp)
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.45f))
+                        .background(
+                            if (flashMode == ImageCapture.FLASH_MODE_ON) EmeraldPrimary
+                            else Color.Black.copy(alpha = 0.50f)
+                        )
+                        .clickable {
+                            flashMode = when (flashMode) {
+                                ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
+                                ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_OFF
+                                else -> ImageCapture.FLASH_MODE_AUTO
+                            }
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
                     val icon = when (flashMode) {
                         ImageCapture.FLASH_MODE_ON -> Icons.Rounded.FlashOn
                         ImageCapture.FLASH_MODE_OFF -> Icons.Rounded.FlashOff
                         else -> Icons.Rounded.FlashAuto
                     }
-                    Icon(icon, contentDescription = "闪光灯模式", tint = Color.White)
+                    Icon(
+                        icon,
+                        contentDescription = "闪光灯模式",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
         }
 
-        // 实时智能锁边提示胶囊
+        // 底部一体化区域：智能状态胶囊 + 单页/多页模式栏 + 严格居中三列快门栏（杜绝硬编码高度遮挡）
         val statusTip = when {
             liveState.isLocked && autoCapture -> "已自动锁边，正在清晰拍摄…"
             liveState.quad != null && autoCapture -> "已锁定文档边缘，请稳住手机自动拍"
             liveState.quad != null -> "已锁定文档边缘，点击快门拍摄"
-            else -> "对准文档，AI 自动识别边缘（含骑缝章完整保留）"
+            else -> "对准文档，AI 自动识别边缘（含骑缝章保护）"
         }
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = if (liveState.quad != null) EmeraldPrimary.copy(alpha = 0.86f) else Color.Black.copy(alpha = 0.56f),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 148.dp)
-        ) {
-            Text(
-                text = statusTip,
-                color = Color.White,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-            )
-        }
-
-        // 底部快门与批量完成栏
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.64f))
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp, vertical = 20.dp)
+                .fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (liveState.quad != null) EmeraldPrimary.copy(alpha = 0.90f) else Color.Black.copy(alpha = 0.58f),
+                modifier = Modifier.padding(horizontal = 20.dp)
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = onPickGallery)
-                        .padding(8.dp)
+                Text(
+                    text = statusTip,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                // 居中模式切换胶囊（单页 / 连续多页）
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color.White.copy(alpha = 0.14f)
                 ) {
-                    Icon(Icons.Rounded.PhotoLibrary, contentDescription = "相册导入", tint = Color.White, modifier = Modifier.size(28.dp))
-                    Text("相册", color = Color.White.copy(alpha = 0.85f))
+                    Row(modifier = Modifier.padding(3.dp)) {
+                        ModePill("单页", selected = !batchMode) { batchMode = false }
+                        ModePill("连续多页", selected = batchMode) { batchMode = true }
+                    }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .size(76.dp)
-                        .clip(CircleShape)
-                        .border(4.dp, if (liveState.quad != null) EmeraldBright else Color.White, CircleShape)
-                        .padding(6.dp)
-                        .clip(CircleShape)
-                        .background(if (isCapturing) EmeraldBright else Color.White)
-                        .clickable(enabled = !isCapturing, onClick = ::takePhoto)
-                )
+                Spacer(Modifier.height(16.dp))
 
-                if (capturedFiles.isNotEmpty()) {
-                    Button(
-                        onClick = {
-                            val list = capturedFiles.toList()
-                            capturedFiles.clear()
-                            onCompleteCaptures(list)
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),
-                        shape = RoundedCornerShape(16.dp)
+                // 严格对称三列快门区：左右 weight(1f) 保证快门始终绝对居中
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterStart
                     ) {
-                        Box(
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .border(1.dp, Color.White, RoundedCornerShape(6.dp))
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onPickGallery)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
-                            FileBitmapImage(
-                                file = capturedFiles.last(),
-                                cacheKey = capturedFiles.size.toLong(),
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                maxDim = 160,
-                                modifier = Modifier.fillMaxSize()
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = 0.16f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.PhotoLibrary,
+                                    contentDescription = "相册导入",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "相册",
+                                color = Color.White.copy(alpha = 0.90f),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
-                        Spacer(Modifier.width(6.dp))
-                        Text("完成(${capturedFiles.size})", fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.width(2.dp))
-                        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
-                } else {
-                    Spacer(Modifier.width(64.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .size(74.dp)
+                            .clip(CircleShape)
+                            .border(3.5.dp, if (liveState.quad != null) EmeraldBright else Color.White, CircleShape)
+                            .padding(5.5.dp)
+                            .clip(CircleShape)
+                            .background(if (isCapturing) EmeraldBright else Color.White)
+                            .clickable(enabled = !isCapturing, onClick = ::takePhoto)
+                    )
+
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.CenterEnd
+                    ) {
+                        if (capturedFiles.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = EmeraldPrimary,
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        val list = capturedFiles.toList()
+                                        capturedFiles.clear()
+                                        onCompleteCaptures(list)
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .border(1.dp, Color.White.copy(alpha = 0.85f), RoundedCornerShape(6.dp))
+                                    ) {
+                                        FileBitmapImage(
+                                            file = capturedFiles.last(),
+                                            cacheKey = capturedFiles.size.toLong(),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            maxDim = 160,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                    Text(
+                                        text = "完成(${capturedFiles.size})",
+                                        color = Color.White,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -564,16 +650,22 @@ private fun mapQuadFillCenter(
 
 @Composable
 private fun ModePill(label: String, selected: Boolean, onClick: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = if (selected) EmeraldPrimary else Color.Transparent,
-        modifier = Modifier.clickable(onClick = onClick)
+    Box(
+        modifier = Modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (selected) EmeraldPrimary else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            color = Color.White,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            color = if (selected) Color.White else Color.White.copy(alpha = 0.78f),
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

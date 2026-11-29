@@ -1040,8 +1040,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             }
             if (leftPts.size < 6) return null
 
-            val maxSlope = Math.tan(Math.toRadians(3.5))
-            val tol = sw * 0.011
+            val maxSlope = Math.tan(Math.toRadians(3.0))
+            val tol = sw * 0.0085
             var bestInliers = emptyList<Point>()
             for (i in leftPts.indices) {
                 for (j in i + 1 until leftPts.size) {
@@ -1059,7 +1059,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
 
-            if (bestInliers.size < 6) return null
+            if (bestInliers.size < 6 || bestInliers.size < (leftPts.size * 0.42).roundToInt()) return null
             val ySpan = (bestInliers.maxOf { it.y } - bestInliers.minOf { it.y }) / sh
             if (ySpan < 0.32) return null
 
@@ -1075,7 +1075,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             if (den < 1e-3) return null
             val slope = num / den
             val deg = Math.toDegrees(atan2(slope, 1.0))
-            if (abs(deg) < 0.22 || abs(deg) > 3.5) return null
+            if (abs(deg) < 0.25 || abs(deg) > 3.0) return null
 
             // 纯水平错切矩阵：x' = x - slope * (y - h/2), y' = y（保持横线绝对 0.0° 水平不变！）
             val shearMat = Mat(2, 3, CvType.CV_64FC1)
@@ -1111,12 +1111,13 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     }
 
     /**
-     * 全能扫描王级第二阶段精展平 —— Textline-Guided 2D 光滑多项式文本行拉直：
-     * 1. 提取整页高置信度长文本行与表格横线骨架；
-     * 2. 每条行拟合 2/3 次带岭正则光滑多项式（单字母尺度绝对刚性、绝不扭曲字形）；
-     * 3. 沿页面纵向分段线性插值构造全局 2D 连续垂直拉直位移场；
-     * 4. 若全页最大弯曲 < 2.0px（原本已笔直），直接零重采样返回 null 保留 100% 原始锐度；
-     * 5. 否则单次 INTER_CUBIC remap 将弧形/波浪文字拉至直尺级工整水平！
+     * v1.7 零局部拉伸版 Textline-Guided 全局 2D 光滑曲面拉直：
+     * 1. 纯水平 1px 闭运算（杜绝多栏紧密行上下粘连或跨栏误连）；
+     * 2. 行内去均值（Within-Line Demeaned）联合拟合全局 6 项光滑 2D 多项式 + 4 轮 Huber IRLS 鲁棒正则，
+     *    左右分栏短行天然共用同一张全局物理曲面，从数学根源杜绝邻行打架导致的局部文字拉长/压扁/歪斜；
+     * 3. 对空白区域（如半页留白对账单）锁定 y 边界外推，绝不产生边缘飞逸；
+     * 4. 严格雅可比硬护栏（最大纵向拉伸 <= 4.5%、最大水平斜率 <= 7.5%）与真实增益校验（RMS 至少下降 28%），
+     *    平纸零重采样直接返回 null 保持 100% 原生锐度。
      */
     private fun textlineGuidedDewarp2D(bgr: Mat): Mat? {
         val w = bgr.cols()
@@ -1133,8 +1134,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val horiz = Mat()
         val hierarchy = Mat()
         val contours = ArrayList<MatOfPoint>()
-        val kw = max(21, (sw * 0.048).roundToInt() or 1)
-        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kw.toDouble(), 5.0))
+        // 纯水平闭运算 (height = 1)：只连同行字距，绝不把上下紧密行或左右栏粘成歪斜大块！
+        val kw = max(15, (sw * 0.028).roundToInt() or 1)
+        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kw.toDouble(), 1.0))
 
         try {
             Imgproc.resize(bgr, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
@@ -1159,10 +1161,19 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             Imgproc.morphologyEx(bin, horiz, Imgproc.MORPH_CLOSE, kernel)
             Imgproc.findContours(horiz, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
 
-            val nCols = 32
-            val xsGrid = DoubleArray(nCols) { c -> c.toDouble() * (sw - 1) / (nCols - 1) }
-            val xnGrid = DoubleArray(nCols) { c -> (xsGrid[c] / sw) * 2.0 - 1.0 }
-            val records = ArrayList<Pair<Double, DoubleArray>>() // (yNorm, dyCurveFullPx)
+            // 收集经过严格单行过滤的观测行 (xnArr, ynVal, yObsArr, lineWeight)
+            class LineObs(
+                val xn: DoubleArray,
+                val yn: Double,
+                val ys: DoubleArray,
+                val weight: Double
+            )
+
+            val lineObsList = ArrayList<LineObs>()
+            var minXNorm = 1e9
+            var maxXNorm = -1e9
+            var minYNorm = 1e9
+            var maxYNorm = -1e9
 
             for (cnt in contours) {
                 val rect = Imgproc.boundingRect(cnt)
@@ -1170,9 +1181,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 val y = rect.y
                 val cw = rect.width
                 val ch = rect.height
-                if (cw < sw * 0.24 || ch > sh * 0.095 || ch < 2 || cw < ch * 3.8) continue
+                // 严苛单行约束：宽 >= 22% 页宽、高 <= 5.5% 页高、宽高比 >= 5.0（彻底拦住多行段落块）
+                if (cw < sw * 0.22 || ch > sh * 0.055 || ch < 1 || cw < ch * 5.0) continue
 
-                // 掩码隔离当前单行，避免上下邻行干扰
                 val lineMask = Mat.zeros(ch, cw, CvType.CV_8UC1)
                 val shiftedPts = cnt.toArray().map { Point(it.x - x, it.y - y) }.toTypedArray()
                 val shiftedCnt = MatOfPoint(*shiftedPts)
@@ -1210,35 +1221,27 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     if (xsObs.size < 8) continue
                     val xnObs = DoubleArray(xsObs.size) { i -> (xsObs[i] / sw) * 2.0 - 1.0 }
                     val yObsArr = DoubleArray(ysObs.size) { i -> ysObs[i] }
-                    val deg = if (cw >= sw * 0.48) 3 else 2
-                    val coeffs = fitPolynomialRidge(xnObs, yObsArr, deg) ?: continue
 
-                    // 校验拟合残差，排除异常非文本块
+                    // 单行二次曲线残差初筛，剔除非文本图形或异常噪块
+                    val coeffs = fitPolynomialRidge(xnObs, yObsArr, 2) ?: continue
                     val resids = DoubleArray(xnObs.size) { i ->
                         abs(yObsArr[i] - evalPoly(coeffs, xnObs[i]))
                     }.apply { sort() }
                     val medResid = resids[resids.size / 2]
-                    if (medResid > max(3.5, ch * 0.25)) continue
+                    if (medResid > max(2.2, ch * 0.20)) continue
 
                     val sortedY = yObsArr.sortedArray()
-                    val yBase = sortedY[sortedY.size / 2]
-                    val lx = xsObs.first()
-                    val rx = xsObs.last()
-                    val lv = evalPoly(coeffs, (lx / sw) * 2.0 - 1.0) - yBase
-                    val rv = evalPoly(coeffs, (rx / sw) * 2.0 - 1.0) - yBase
+                    val yMed = sortedY[sortedY.size / 2]
+                    val ynVal = (yMed / sh) * 2.0 - 1.0
+                    val isRule = (ch <= sh * 0.012) && (cw >= sw * 0.30)
+                    val spanRatio = cw.toDouble() / sw.toDouble()
+                    val lineW = (if (isRule) 2.5 else 1.0) * (0.5 + spanRatio)
+                    lineObsList.add(LineObs(xnObs, ynVal, yObsArr, lineW))
 
-                    var maxAbsDy = 0.0
-                    val dyFull = DoubleArray(nCols) { c ->
-                        val raw = when {
-                            xsGrid[c] < lx -> lv
-                            xsGrid[c] > rx -> rv
-                            else -> evalPoly(coeffs, xnGrid[c]) - yBase
-                        }
-                        maxAbsDy = max(maxAbsDy, abs(raw))
-                        raw / scale
-                    }
-                    if (maxAbsDy > sh * 0.065) continue
-                    records.add((yBase / sh) to dyFull)
+                    minXNorm = min(minXNorm, xsObs.first() / sw)
+                    maxXNorm = max(maxXNorm, xsObs.last() / sw)
+                    minYNorm = min(minYNorm, ynVal)
+                    maxYNorm = max(maxYNorm, ynVal)
                 } finally {
                     lineMask.release()
                     shiftedCnt.release()
@@ -1247,39 +1250,155 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
 
-            if (records.size < 2) return null
-            records.sortBy { it.first }
+            // 覆盖度检查：至少 3 条有效行、横向跨度 >= 45% 页宽、纵向跨度 >= 15% 页高（yn 跨度 >= 0.30）
+            if (lineObsList.size < 3) return null
+            if ((maxXNorm - minXNorm) < 0.45 || (maxYNorm - minYNorm) < 0.30) return null
 
-            // 沿页面纵向分段线性插值到 (nRows=32, nCols=32) 网格
-            val nRows = 32
-            val gridDy = FloatArray(nRows * nCols)
-            var globalMaxAbs = 0f
-            for (r in 0 until nRows) {
-                val yn = r.toDouble() / (nRows - 1)
-                val rowOff = r * nCols
-                val firstY = records.first().first
-                val lastY = records.last().first
-                for (c in 0 until nCols) {
-                    val v = when {
-                        yn <= firstY -> records.first().second[c]
-                        yn >= lastY -> records.last().second[c]
-                        else -> {
-                            var hi = 1
-                            while (hi < records.size - 1 && records[hi].first < yn) hi++
-                            val lo = hi - 1
-                            val y0 = records[lo].first
-                            val y1 = records[hi].first
-                            val t = if (abs(y1 - y0) < 1e-6) 0.0 else (yn - y0) / (y1 - y0)
-                            records[lo].second[c] * (1.0 - t) + records[hi].second[c] * t
-                        }
-                    }.toFloat()
-                    gridDy[rowOff + c] = v
-                    globalMaxAbs = max(globalMaxAbs, abs(v))
+            // 6 项全局 2D 基函数 [x, x^2, xy, x^3, x^2 y, x y^2]（不含纯 y 项，绝不扭曲行距）
+            fun evalBasis(xn: Double, yn: Double, out: DoubleArray) {
+                val x2 = xn * xn
+                out[0] = xn
+                out[1] = x2
+                out[2] = xn * yn
+                out[3] = x2 * xn
+                out[4] = x2 * yn
+                out[5] = xn * yn * yn
+            }
+
+            val totalPts = lineObsList.sumOf { it.xn.size }
+            val designX = Array(totalPts) { DoubleArray(6) }
+            val targetY = DoubleArray(totalPts)
+            val baseW = DoubleArray(totalPts)
+
+            var rowPtr = 0
+            val tmpPhi = DoubleArray(6)
+            for (line in lineObsList) {
+                val m = line.xn.size
+                val phiBar = DoubleArray(6)
+                var yBar = 0.0
+                for (i in 0 until m) {
+                    evalBasis(line.xn[i], line.yn, tmpPhi)
+                    for (k in 0 until 6) phiBar[k] += tmpPhi[k]
+                    yBar += line.ys[i]
+                }
+                for (k in 0 until 6) phiBar[k] /= m.toDouble()
+                yBar /= m.toDouble()
+
+                val ptW = line.weight / m.toDouble()
+                for (i in 0 until m) {
+                    evalBasis(line.xn[i], line.yn, tmpPhi)
+                    val dst = designX[rowPtr]
+                    for (k in 0 until 6) dst[k] = tmpPhi[k] - phiBar[k]
+                    targetY[rowPtr] = line.ys[i] - yBar
+                    baseW[rowPtr] = ptW
+                    rowPtr++
                 }
             }
 
-            // 全页弯曲不足 2.0px 时无需重采样，100% 保持原像素锐利度
-            if (globalMaxAbs < 2.0f) return null
+            val ridgeDiag = doubleArrayOf(1e-3, 2e-3, 4e-3, 8e-3, 1.2e-2, 1.2e-2)
+            var wVec = DoubleArray(6)
+            val huberDelta = 1.8
+
+            // 4 轮 Huber IRLS 鲁棒拟合，自动压制个别异常行
+            for (iter in 0 until 4) {
+                val aMat = Array(6) { DoubleArray(6) }
+                val bVec = DoubleArray(6)
+                for (i in 0 until totalPts) {
+                    val xi = designX[i]
+                    val wi = if (iter == 0) {
+                        baseW[i]
+                    } else {
+                        var pred = 0.0
+                        for (k in 0 until 6) pred += xi[k] * wVec[k]
+                        val r = abs(targetY[i] - pred)
+                        val huber = if (r <= huberDelta) 1.0 else huberDelta / max(r, 1e-6)
+                        baseW[i] * huber
+                    }
+                    val yi = targetY[i]
+                    for (r in 0 until 6) {
+                        val wXr = wi * xi[r]
+                        bVec[r] += wXr * yi
+                        for (c in r until 6) {
+                            aMat[r][c] += wXr * xi[c]
+                        }
+                    }
+                }
+                for (r in 0 until 6) {
+                    for (c in 0 until r) aMat[r][c] = aMat[c][r]
+                    aMat[r][r] += ridgeDiag[r]
+                }
+                val sol = solveLinearSystem(aMat, bVec) ?: return null
+                wVec = sol
+            }
+
+            // 计算拟合前后加权 RMS 真实拉直收益
+            var sumW = 0.0
+            var sqBefore = 0.0
+            var sqAfter = 0.0
+            for (i in 0 until totalPts) {
+                val xi = designX[i]
+                var pred = 0.0
+                for (k in 0 until 6) pred += xi[k] * wVec[k]
+                val y0 = targetY[i]
+                val y1 = y0 - pred
+                val wi = baseW[i]
+                sumW += wi
+                sqBefore += wi * y0 * y0
+                sqAfter += wi * y1 * y1
+            }
+            if (sumW <= 1e-9) return null
+            val rmsBefore = sqrt(sqBefore / sumW)
+            val rmsAfter = sqrt(sqAfter / sumW)
+            if (rmsAfter > rmsBefore * 0.72 || (rmsBefore - rmsAfter) < 0.55) return null
+
+            // 生成 32x32 光滑位移网格（对空白区锁定 yn in [minYNorm, maxYNorm] 防外推飞逸）
+            val nRows = 32
+            val nCols = 32
+            val gridDy = FloatArray(nRows * nCols)
+            var sumDy = 0.0
+            for (r in 0 until nRows) {
+                val ynRaw = (r.toDouble() / (nRows - 1)) * 2.0 - 1.0
+                val ynClamped = ynRaw.coerceIn(minYNorm, maxYNorm)
+                val rowOff = r * nCols
+                for (c in 0 until nCols) {
+                    val xn = (c.toDouble() / (nCols - 1)) * 2.0 - 1.0
+                    evalBasis(xn, ynClamped, tmpPhi)
+                    var dySmall = 0.0
+                    for (k in 0 until 6) dySmall += tmpPhi[k] * wVec[k]
+                    val dyFull = dySmall / scale
+                    gridDy[rowOff + c] = dyFull.toFloat()
+                    sumDy += dyFull
+                }
+            }
+            val meanDy = (sumDy / (nRows * nCols)).toFloat()
+            var globalMaxAbs = 0f
+            for (i in gridDy.indices) {
+                val v = gridDy[i] - meanDy
+                gridDy[i] = v
+                globalMaxAbs = max(globalMaxAbs, abs(v))
+            }
+
+            // 硬位移与雅可比安全护栏：杜绝平纸重采样与任何肉眼可见的局部拉伸/歪斜
+            if (globalMaxAbs < 2.2f || globalMaxAbs > h * 0.045f) return null
+
+            val cellDy = h.toFloat() / (nRows - 1)
+            val cellDx = w.toFloat() / (nCols - 1)
+            var maxVertStretch = 0f
+            var maxHorizSlope = 0f
+            for (r in 0 until nRows) {
+                val rowOff = r * nCols
+                for (c in 0 until nCols) {
+                    if (r + 1 < nRows) {
+                        val d = abs(gridDy[(r + 1) * nCols + c] - gridDy[rowOff + c]) / cellDy
+                        maxVertStretch = max(maxVertStretch, d)
+                    }
+                    if (c + 1 < nCols) {
+                        val d = abs(gridDy[rowOff + c + 1] - gridDy[rowOff + c]) / cellDx
+                        maxHorizSlope = max(maxHorizSlope, d)
+                    }
+                }
+            }
+            if (maxVertStretch > 0.045f || maxHorizSlope > 0.075f) return null
 
             // 精确 align_corners 双线性插值生成全图 mapX / mapY（零三次过冲！）
             val mapX = Mat(h, w, CvType.CV_32FC1)
@@ -1332,6 +1451,34 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             kernel.release()
             contours.forEach { it.release() }
         }
+    }
+
+    /**
+     * 列主元高斯消元求解小型稠密线性方程组 A * x = b。
+     */
+    private fun solveLinearSystem(a: Array<DoubleArray>, b: DoubleArray): DoubleArray? {
+        val m = b.size
+        for (col in 0 until m) {
+            var pivot = col
+            for (r in col + 1 until m) {
+                if (abs(a[r][col]) > abs(a[pivot][col])) pivot = r
+            }
+            if (abs(a[pivot][col]) < 1e-9) return null
+            if (pivot != col) {
+                val tmpRow = a[col]; a[col] = a[pivot]; a[pivot] = tmpRow
+                val tmpB = b[col]; b[col] = b[pivot]; b[pivot] = tmpB
+            }
+            val div = a[col][col]
+            for (c in col until m) a[col][c] /= div
+            b[col] /= div
+            for (r in 0 until m) {
+                if (r == col) continue
+                val f = a[r][col]
+                for (c in col until m) a[r][c] -= f * a[col][c]
+                b[r] -= f * b[col]
+            }
+        }
+        return b
     }
 
     /**

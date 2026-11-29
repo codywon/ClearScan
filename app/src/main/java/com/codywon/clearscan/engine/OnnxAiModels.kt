@@ -339,8 +339,8 @@ class OnnxAiModels(private val context: Context) {
                     // 1. 检测非平面弯曲度：比较 UV 网格与四个角点确定的平坦双线性平面的最大残差
                     val curvature = measureNonPlanarCurvature(normX, normY, gridW, gridH)
                     Log.i(TAG, "UVDoc measured non-planar curvature = %.4f".format(curvature))
-                    if (skipIfFlat && curvature < 0.022f) {
-                        // 纸张基本平整，跳过自由网格变形，交由零畸变平面透视保持原生 PDF 级笔直字体！
+                    if (skipIfFlat && curvature < 0.032f) {
+                        // 纸张基本平整或仅轻微弯曲，跳过自由神经网络网格变形，交由零畸变 A4 透视 + 全局光滑文本行曲面处理！
                         return null
                     }
 
@@ -361,6 +361,12 @@ class OnnxAiModels(private val context: Context) {
                         gyMat.release()
                         gxSmooth.release()
                         gySmooth.release()
+                    }
+
+                    // 2.5 网格雅可比健康度硬校验：拦截半页留白导致的局部异常拉伸、折叠或局部剧烈错切
+                    if (!isUvGridGeometricallyHealthy(normX, normY, gridW, gridH)) {
+                        Log.w(TAG, "UVDoc grid failed Jacobian health check; falling back to planar perspective")
+                        return null
                     }
 
                     // 3. 精确 align_corners 双线性插值构造输出尺寸 mapX / mapY（零三次插值过冲震荡！）
@@ -465,5 +471,53 @@ class OnnxAiModels(private val context: Context) {
         }
         residuals.sort()
         return residuals[(residuals.size * 0.90).toInt().coerceIn(0, residuals.lastIndex)]
+    }
+
+    /**
+     * 校验平滑后的 UV 网格局部雅可比行列式与步长一致性：
+     * 防止神经网络在半页空白或低对比度纸张上输出局部拉伸/压扁/折叠网格。
+     */
+    private fun isUvGridGeometricallyHealthy(
+        normX: FloatArray,
+        normY: FloatArray,
+        gridW: Int,
+        gridH: Int
+    ): Boolean {
+        if (gridW < 4 || gridH < 4) return false
+        val dxs = ArrayList<Float>((gridH - 2) * (gridW - 2))
+        val dys = ArrayList<Float>((gridH - 2) * (gridW - 2))
+        for (r in 1 until gridH - 1) {
+            for (c in 1 until gridW - 1) {
+                val idx = r * gridW + c
+                dxs.add(normX[idx + 1] - normX[idx])
+                dys.add(normY[idx + gridW] - normY[idx])
+            }
+        }
+        dxs.sort()
+        dys.sort()
+        val medDx = dxs[dxs.size / 2]
+        val medDy = dys[dys.size / 2]
+        if (medDx <= 0.012f || medDy <= 0.012f) return false
+
+        var badCells = 0
+        var totalCells = 0
+        for (r in 1 until gridH - 1) {
+            for (c in 1 until gridW - 1) {
+                val idx = r * gridW + c
+                val duxDx = normX[idx + 1] - normX[idx]
+                val duyDx = normY[idx + 1] - normY[idx]
+                val duxDy = normX[idx + gridW] - normX[idx]
+                val duyDy = normY[idx + gridW] - normY[idx]
+                val jac = duxDx * duyDy - duxDy * duyDx
+                if (jac <= 0f) return false // 出现网格折叠，立即拒用！
+                totalCells++
+                val stretchBad = duxDx < medDx * 0.45f || duxDx > medDx * 1.85f ||
+                    duyDy < medDy * 0.45f || duyDy > medDy * 1.85f
+                val shearBad = kotlin.math.abs(duyDx) > medDx * 0.48f ||
+                    kotlin.math.abs(duxDy) > medDy * 0.48f
+                if (stretchBad || shearBad) badCells++
+            }
+        }
+        return totalCells > 0 && badCells.toFloat() / totalCells.toFloat() <= 0.04f
     }
 }
