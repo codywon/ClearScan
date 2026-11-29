@@ -62,7 +62,12 @@ class DocumentRepository(
     fun pageDir(pageId: String): File = File(rootDir, "pages/$pageId").apply { mkdirs() }
     fun originalFile(pageId: String): File = File(pageDir(pageId), "original.jpg")
     fun warpedFile(pageId: String): File = File(pageDir(pageId), "warped.jpg")
-    fun processedFile(pageId: String): File = File(pageDir(pageId), "processed.jpg")
+    fun processedFile(pageId: String): File {
+        val png = File(pageDir(pageId), "processed.png")
+        if (png.exists()) return png
+        val legacyJpg = File(pageDir(pageId), "processed.jpg")
+        return if (legacyJpg.exists()) legacyJpg else png
+    }
     fun thumbFile(pageId: String): File = File(pageDir(pageId), "thumb.jpg")
 
     fun createDefaultTitle(): String {
@@ -116,7 +121,7 @@ class DocumentRepository(
         val result = engine.processFullPipeline(origBmp, det.quad, options)
         try {
             saveBitmapJpeg(result.warped, warpedFile(pageId), 92)
-            saveBitmapJpeg(result.processed, processedFile(pageId), 95)
+            saveBitmapPng(result.processed, File(pageDir(pageId), "processed.png"))
             val thumb = engine.makeThumbnail(result.processed, 480)
             try {
                 saveBitmapJpeg(thumb, thumbFile(pageId), 86)
@@ -190,7 +195,7 @@ class DocumentRepository(
 
         try {
             saveBitmapJpeg(result.warped, warpedFile(pageId), 92)
-            saveBitmapJpeg(result.processed, processedFile(pageId), 95)
+            saveBitmapPng(result.processed, File(pageDir(pageId), "processed.png"))
             val thumb = engine.makeThumbnail(result.processed, 480)
             try {
                 saveBitmapJpeg(thumb, thumbFile(pageId), 86)
@@ -299,6 +304,13 @@ class DocumentRepository(
         dest.parentFile?.mkdirs()
         FileOutputStream(dest).use { out ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        }
+    }
+
+    private fun saveBitmapPng(bitmap: Bitmap, dest: File) {
+        dest.parentFile?.mkdirs()
+        FileOutputStream(dest).use { out ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
     }
 }

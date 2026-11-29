@@ -299,6 +299,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun exportAndActionPng(
+        context: Context,
+        doc: DocumentGroup,
+        pageIndex: Int,
+        action: PngAction
+    ) {
+        if (doc.pages.isEmpty()) return
+        val safeIdx = pageIndex.coerceIn(0, doc.pages.lastIndex)
+        val curPage = doc.pages[safeIdx]
+        val baseTitle = doc.title.ifBlank { "扫描文档" }
+        val singleName = if (doc.pages.size > 1) "${baseTitle}_P${safeIdx + 1}" else baseTitle
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    busyMessage = when (action) {
+                        PngAction.SAVE_ALL -> "正在保存全部 ${doc.pages.size} 页高清 PNG…"
+                        PngAction.COPY_CURRENT -> "正在复制高清 PNG…"
+                        else -> "正在导出高清无损 PNG…"
+                    }
+                )
+            }
+            try {
+                when (action) {
+                    PngAction.SAVE_CURRENT -> {
+                        val path = withContext(Dispatchers.IO) {
+                            PdfExportHelper.savePngToGallery(context, repository.processedFile(curPage.id), singleName)
+                        }
+                        _uiState.update { it.copy(busyMessage = null, toastMessage = "高清 PNG 已存至 $path") }
+                    }
+                    PngAction.SAVE_ALL -> {
+                        withContext(Dispatchers.IO) {
+                            doc.pages.forEachIndexed { i, p ->
+                                val name = if (doc.pages.size > 1) "${baseTitle}_P${i + 1}" else baseTitle
+                                PdfExportHelper.savePngToGallery(context, repository.processedFile(p.id), name)
+                            }
+                        }
+                        _uiState.update {
+                            it.copy(busyMessage = null, toastMessage = "已保存全部 ${doc.pages.size} 页高清 PNG 到相册/ClearScan")
+                        }
+                    }
+                    PngAction.COPY_CURRENT -> {
+                        withContext(Dispatchers.IO) {
+                            PdfExportHelper.copyPngToClipboard(context, repository.processedFile(curPage.id), singleName)
+                        }
+                        _uiState.update {
+                            it.copy(busyMessage = null, toastMessage = "已复制高清 PNG，可直接粘贴到微信/飞书发送")
+                        }
+                    }
+                    PngAction.SHARE_CURRENT -> {
+                        val srcFile = repository.processedFile(curPage.id)
+                        _uiState.update { it.copy(busyMessage = null) }
+                        PdfExportHelper.sharePng(context, srcFile, singleName)
+                    }
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(busyMessage = null, toastMessage = "PNG 导出失败：${e.message}") }
+            }
+        }
+    }
+
     fun exportAndActionPdf(
         context: Context,
         doc: DocumentGroup,
@@ -346,4 +407,11 @@ enum class PdfAction {
     SHARE,
     SAVE_DOWNLOADS,
     OPEN_READER
+}
+
+enum class PngAction {
+    SAVE_CURRENT,
+    SAVE_ALL,
+    COPY_CURRENT,
+    SHARE_CURRENT
 }

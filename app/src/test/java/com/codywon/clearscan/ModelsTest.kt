@@ -21,7 +21,7 @@ class ModelsTest {
         assertEquals(ScanFilterMode.SUPER_HD, opts.mode)
         assertEquals(AspectMode.A4_AUTO, opts.aspectMode)
         assertEquals(true, opts.dewarp)
-        assertEquals(0.85f, opts.shadowRemoval, 0.001f)
+        assertEquals(0.96f, opts.shadowRemoval, 0.001f)
         assertEquals(1.0f, opts.sharpness, 0.001f)
     }
 }

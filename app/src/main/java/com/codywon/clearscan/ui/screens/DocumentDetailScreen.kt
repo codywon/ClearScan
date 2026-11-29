@@ -40,9 +40,11 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.RotateRight
@@ -102,6 +104,7 @@ import com.codywon.clearscan.data.PdfQuality
 import com.codywon.clearscan.data.ScanFilterMode
 import com.codywon.clearscan.data.ScanPage
 import com.codywon.clearscan.ui.PdfAction
+import com.codywon.clearscan.ui.PngAction
 import com.codywon.clearscan.ui.components.FileBitmapImage
 import com.codywon.clearscan.ui.theme.EmeraldPrimary
 import kotlinx.coroutines.launch
@@ -123,7 +126,8 @@ fun DocumentDetailScreen(
     onAddPageGallery: () -> Unit,
     onMovePage: (from: Int, to: Int) -> Unit,
     onDeletePage: (pageId: String) -> Unit,
-    onExportPdf: (title: String, layout: PdfLayout, quality: PdfQuality, action: PdfAction) -> Unit
+    onExportPdf: (title: String, layout: PdfLayout, quality: PdfQuality, action: PdfAction) -> Unit,
+    onExportPng: (pageIndex: Int, action: PngAction) -> Unit = { _, _ -> }
 ) {
     val pages = document.pages
     if (pages.isEmpty()) return
@@ -187,7 +191,7 @@ fun DocumentDetailScreen(
                     ) {
                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("分享 PDF", fontWeight = FontWeight.SemiBold)
+                        Text("导出 / 分享", fontWeight = FontWeight.SemiBold)
                     }
                 }
             )
@@ -454,8 +458,10 @@ fun DocumentDetailScreen(
     if (showShareSheet) {
         PdfShareSheet(
             document = document,
+            currentPageIndex = pagerState.currentPage,
             onDismiss = { showShareSheet = false },
-            onExport = onExportPdf
+            onExport = onExportPdf,
+            onExportPng = { action -> onExportPng(pagerState.currentPage, action) }
         )
     }
 
@@ -493,6 +499,7 @@ fun DocumentDetailScreen(
             onPageChanged = { newIdx ->
                 scope.launch { pagerState.scrollToPage(newIdx) }
             },
+            onExportPng = { pageIdx, action -> onExportPng(pageIdx, action) },
             onDismiss = { showFullscreen = false }
         )
     }
@@ -639,6 +646,7 @@ private fun FullscreenDocumentDialog(
     initialPage: Int,
     repository: DocumentRepository,
     onPageChanged: (Int) -> Unit,
+    onExportPng: (Int, PngAction) -> Unit,
     onDismiss: () -> Unit
 ) {
     val fsPagerState = rememberPagerState(
@@ -758,7 +766,7 @@ private fun FullscreenDocumentDialog(
                 }
             }
 
-            // 底部提示胶囊
+            // 底部快捷 PNG 导出/复制栏 + 手势提示
             AnimatedVisibility(
                 visible = showChrome,
                 enter = fadeIn(),
@@ -766,18 +774,76 @@ private fun FullscreenDocumentDialog(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(bottom = 18.dp)
+                    .padding(bottom = 16.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color.Black.copy(alpha = 0.6f)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = if (showOriginal) "当前为未增强原图" else "双指自由缩放 · 双击放大/复位 · 长按对比原图",
-                        color = Color.White.copy(alpha = 0.9f),
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.White.copy(alpha = 0.16f),
+                            modifier = Modifier.clickable {
+                                onExportPng(fsPagerState.currentPage, PngAction.SAVE_CURRENT)
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Text("存高清 PNG", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color.White.copy(alpha = 0.16f),
+                            modifier = Modifier.clickable {
+                                onExportPng(fsPagerState.currentPage, PngAction.COPY_CURRENT)
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Text("复制 PNG", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = EmeraldPrimary,
+                            modifier = Modifier.clickable {
+                                onExportPng(fsPagerState.currentPage, PngAction.SHARE_CURRENT)
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                Text("分享图", color = Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color.Black.copy(alpha = 0.56f)
+                    ) {
+                        Text(
+                            text = if (showOriginal) "当前为未增强原图" else "双指自由缩放 · 双击放大/复位 · 长按对比原图",
+                            color = Color.White.copy(alpha = 0.85f),
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1022,7 +1088,7 @@ private fun FineTuneSheet(
             ) {
                 Text("精细画质调校", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 TextButton(onClick = {
-                    shadow = 0.85f
+                    shadow = 0.96f
                     sharpness = 1.0f
                     stampBoost = 1.0f
                     contrast = 1.0f

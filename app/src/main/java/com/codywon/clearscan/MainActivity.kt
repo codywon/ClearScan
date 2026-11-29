@@ -138,6 +138,9 @@ private fun ClearScanRoot(vm: MainViewModel = viewModel()) {
                     onDeleteDocument = vm::deleteDocument,
                     onExportPdf = { doc, title, layout, quality, action ->
                         vm.exportAndActionPdf(context, doc, title, layout, quality, action)
+                    },
+                    onExportPng = { doc, action ->
+                        vm.exportAndActionPng(context, doc, 0, action)
                     }
                 )
 
@@ -171,6 +174,9 @@ private fun ClearScanRoot(vm: MainViewModel = viewModel()) {
                             onDeletePage = { pageId -> vm.deletePage(doc.id, pageId) },
                             onExportPdf = { title, layout, quality, action ->
                                 vm.exportAndActionPdf(context, doc, title, layout, quality, action)
+                            },
+                            onExportPng = { pageIdx, action ->
+                                vm.exportAndActionPng(context, doc, pageIdx, action)
                             }
                         )
                     } else {

@@ -59,7 +59,7 @@ data class EnhanceOptions(
     val brightness: Int = 0,          // -40..40
     val contrast: Float = 1.0f,       // 0.5..2.0
     val sharpness: Float = 1.0f,      // 0.0..2.0
-    val shadowRemoval: Float = 0.85f, // 0.0..1.0
+    val shadowRemoval: Float = 0.96f, // 0.0..1.0
     val stampBoost: Float = 1.0f,     // 0.0..1.5
     val aspectModeId: String = AspectMode.A4_AUTO.id
 ) {

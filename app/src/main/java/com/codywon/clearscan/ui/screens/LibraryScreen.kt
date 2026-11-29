@@ -70,6 +70,7 @@ import com.codywon.clearscan.data.PdfLayout
 import com.codywon.clearscan.data.PdfQuality
 import com.codywon.clearscan.ui.MainUiState
 import com.codywon.clearscan.ui.PdfAction
+import com.codywon.clearscan.ui.PngAction
 import com.codywon.clearscan.ui.components.FileBitmapImage
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -86,7 +87,8 @@ fun LibraryScreen(
     onPickGallery: () -> Unit,
     onRenameDocument: (String, String) -> Unit,
     onDeleteDocument: (String) -> Unit,
-    onExportPdf: (DocumentGroup, String, PdfLayout, PdfQuality, PdfAction) -> Unit
+    onExportPdf: (DocumentGroup, String, PdfLayout, PdfQuality, PdfAction) -> Unit,
+    onExportPng: (DocumentGroup, PngAction) -> Unit = { _, _ -> }
 ) {
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     var searchExpanded by remember { mutableStateOf(false) }
@@ -278,9 +280,13 @@ fun LibraryScreen(
     sharingDoc?.let { doc ->
         PdfShareSheet(
             document = doc,
+            currentPageIndex = 0,
             onDismiss = { sharingDoc = null },
             onExport = { title, layout, quality, action ->
                 onExportPdf(doc, title, layout, quality, action)
+            },
+            onExportPng = { action ->
+                onExportPng(doc, action)
             }
         )
     }

@@ -1433,11 +1433,12 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     }
 
     /**
-     * 核心「原生 PDF 级」Lab 光滑色调与无缝全彩保鲜重建：
-     * - 零双边模糊、零二值化硬切，小字母笔画纤细均匀、绝不黏连；
-     * - 纸张背景区（含轻微纸纹/背面透字）通过平滑 Hermite 曲线无缝拉至纯白 255；
-     * - 浅灰副标题与正文墨迹保留完整 8-bit 抗锯齿层次，字迹深邃自然；
-     * - 橙红 Logo / 红色公章 / 蓝笔签名通过连续色度门限自然提鲜，绝无生硬拼接脏边！
+     * 核心「原生 PDF 级」Local Ink Dip 局部纸底包络差值重建 + 无缝全彩保鲜（v1.4 升级）：
+     * 1. 计算每个像素相对紧致局部纸底包络 L_local_bg 的墨迹暗陷深度 dip = max(0, L_local_bg - L)：
+     *    - 左上角/边缘残余灰云雾：平坦低梯度 dip ≈ 0 -> 100% 漂白为纯白 255，零灰斑；
+     *    - 底部极淡浅灰联系方式/细小数字：相对紧邻纸底有明确 dip -> 非线性墨迹强化，瞬间清晰利落；
+     *    - 深黑正文与细横线：渐进饱和加深，保留完整 8-bit 抗锯齿零笔画膨胀！
+     * 2. 纯白纸底色偏归零，红章/橙红 Logo/蓝签在 Lab 空间无缝提鲜保留。
      */
     private fun applyNativePdfEnhance(
         normBgr: Mat,
@@ -1448,78 +1449,71 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val h = normBgr.rows()
         val n = w * h
         val lab = Mat()
+        val lChan = Mat(h, w, CvType.CV_8UC1)
+        val lSmall = Mat()
+        val lBgSmall = Mat()
+        val lBgFull = Mat()
         val out = Mat()
         try {
             Imgproc.cvtColor(normBgr, lab, Imgproc.COLOR_BGR2Lab)
             val bytes = ByteArray(n * 3)
             lab.get(0, 0, bytes)
 
-            // 统计亮度直方图，精准定位纸底白点与墨迹黑点
-            val lHist = IntArray(256)
+            // 提取 L 通道并估算紧致局部纸底包络（半径 ~2.6% 降采样宽，精准吞掉任何残余灰雾）
+            val lRaw = ByteArray(n)
             var idx = 0
             for (i in 0 until n) {
-                lHist[bytes[idx].toInt() and 0xFF]++
+                lRaw[i] = bytes[idx]
                 idx += 3
             }
+            lChan.put(0, 0, lRaw)
 
-            fun histPct(p: Double): Float {
-                val target = (n * p / 100.0).toInt()
-                var acc = 0
-                for (v in 0..255) {
-                    acc += lHist[v]
-                    if (acc >= target) return v.toFloat()
-                }
-                return 255f
+            val lw = min(w, 640)
+            val lh = max(16, (h.toDouble() * lw / w).roundToInt())
+            val kl = max(15, (lw * 0.026).roundToInt() or 1)
+            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kl.toDouble(), kl.toDouble()))
+            try {
+                Imgproc.resize(lChan, lSmall, Size(lw.toDouble(), lh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                Imgproc.morphologyEx(lSmall, lBgSmall, Imgproc.MORPH_CLOSE, kernel)
+                Imgproc.GaussianBlur(lBgSmall, lBgSmall, Size(kl.toDouble(), kl.toDouble()), 0.0)
+                Imgproc.resize(lBgSmall, lBgFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            } finally {
+                kernel.release()
             }
 
-            val p75 = histPct(75.0)
-            val p02 = histPct(1.2)
-            // 白点略低于纸底 P75 众数，彻底压掉纸纹与背面微弱透字，同时保护密排文档与浅灰小字
-            val whiteClip = (p75 - 10f).coerceIn(208f, 242f)
-            val blackFloor = (p02 - 8f).coerceIn(0f, 52f)
-            val span = max(45f, whiteClip - blackFloor)
-            val gamma = if (preserveAllColor) 1.08 else 1.18
+            val bgBytes = ByteArray(n)
+            lBgFull.get(0, 0, bgBytes)
 
-            // 预计算 256 级连续光滑亮度 LUT（零断层、零二值锯齿！）
-            val lLut = FloatArray(256) { v ->
-                val lv = v.toFloat()
-                if (lv >= whiteClip) {
-                    255f
-                } else {
-                    val t = ((lv - blackFloor) / span).coerceIn(0f, 1f)
-                    // 在高光接近白点区间做平滑 S-knee 加速过渡到纯白，中暗部温和加深文字
-                    val curved = if (t > 0.84f) {
-                        val u = (t - 0.84f) / 0.16f
-                        val smooth = u * u * (3f - 2f * u)
-                        0.84f.toDouble().pow(gamma).toFloat() * (1f - smooth) + 1.0f * smooth
-                    } else {
-                        t.toDouble().pow(gamma).toFloat()
-                    }
-                    (curved * 255f).coerceIn(0f, 255f)
-                }
-            }
-
+            val deadZone = if (preserveAllColor) 9.5f else 10.5f
+            val decayScale = if (preserveAllColor) 66.0 else 58.0
             val boost = opts.stampBoost.coerceIn(0f, 1.5f)
+
             idx = 0
             for (i in 0 until n) {
-                val lIn = bytes[idx].toInt() and 0xFF
+                val lIn = (bytes[idx].toInt() and 0xFF).toFloat()
+                val lBg = (bgBytes[i].toInt() and 0xFF).toFloat()
                 val aOff = (bytes[idx + 1].toInt() and 0xFF) - 128f
                 val bOff = (bytes[idx + 2].toInt() and 0xFF) - 128f
 
-                val lOut = lLut[lIn]
+                val dip = max(0f, lBg - lIn)
+                val effDip = max(0f, dip - deadZone)
+                val inkDark = (255.0 * (1.0 - exp(-effDip / decayScale))).toFloat()
+                // 保护大面积实心深色块（如粗徽标、深色填充块），不因局部全黑被削弱
+                val absDark = ((170f - lIn) * 1.45f).coerceIn(0f, 255f)
+                var lOut = (255f - max(inkDark, absDark)).coerceIn(0f, 255f)
+                if (lOut > 246f) lOut = 255f
 
                 // 计算纯白背景淡出权重：纸底色偏归零，绝不泛黄发灰
-                val bgFade = ((lOut - 226f) / 24f).coerceIn(0f, 1f)
+                val bgFade = ((lOut - 232f) / 18f).coerceIn(0f, 1f)
                 val chroma = hypot(aOff.toDouble(), bOff.toDouble()).toFloat()
 
                 val chromaGain: Float = if (bgFade >= 0.99f) {
                     0f
                 } else if (preserveAllColor) {
-                    (1f - bgFade) * (1.0f + 0.22f * boost)
+                    (1f - bgFade) * (1.04f + 0.22f * boost)
                 } else {
-                    // 超清模式：低色度黑白字柔顺去彩噪，彩色 Logo/红章/蓝签无缝提鲜保留！
                     val colorWeight = ((chroma - 8f) / 14f).coerceIn(0f, 1f)
-                    val fgScale = 0.18f * (1f - colorWeight) + (1.05f + 0.26f * boost) * colorWeight
+                    val fgScale = 0.14f * (1f - colorWeight) + (1.08f + 0.24f * boost) * colorWeight
                     (1f - bgFade) * fgScale
                 }
 
@@ -1534,6 +1528,10 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             return out
         } finally {
             lab.release()
+            lChan.release()
+            lSmall.release()
+            lBgSmall.release()
+            lBgFull.release()
         }
     }
 
@@ -1541,22 +1539,26 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val w = bgr.cols()
         val h = bgr.rows()
         val strength = shadowRemoval.coerceIn(0f, 1f).toDouble()
-        val workW = min(w, 420)
+        val workW = min(w, 480)
         val scale = workW.toDouble() / w.toDouble()
         val workH = max(16, (h * scale).roundToInt())
 
         val small = Mat()
-        val bgSmall = Mat()
-        val blurSmall = Mat()
-        val bgFull = Mat()
+        val bgMid = Mat()
+        val bgBig = Mat()
+        val bgMax = Mat()
+        val bgMidF = Mat()
+        val bgMaxF = Mat()
+        val bgSmallF = Mat()
         val bgFloat = Mat()
         val srcFloat = Mat()
         val divFloat = Mat()
         val out = Mat()
 
-        val kMorph = max(17, (workW * 0.062).roundToInt() or 1)
-        val kBlur = max(19, (workW * 0.085).roundToInt() or 1)
-        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kMorph.toDouble(), kMorph.toDouble()))
+        val kMid = max(13, (workW * 0.032).roundToInt() or 1)
+        val kBig = max(21, (workW * 0.062).roundToInt() or 1)
+        val kernelMid = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kMid.toDouble(), kMid.toDouble()))
+        val kernelBig = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kBig.toDouble(), kBig.toDouble()))
 
         try {
             Imgproc.resize(bgr, small, Size(workW.toDouble(), workH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
@@ -1572,7 +1574,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 val g = sBytes[si + 1].toInt() and 0xFF
                 val r = sBytes[si + 2].toInt() and 0xFF
                 val spread = max(r, max(g, b)) - min(r, min(g, b))
-                if (r > 140 && g > 140 && b > 140 && spread < 28) {
+                if (r > 130 && g > 130 && b > 130 && spread < 28) {
                     sumB += b; sumG += g; sumR += r; paperCnt++
                 }
                 si += 3
@@ -1598,13 +1600,18 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 if (modified) small.put(0, 0, sBytes)
             }
 
-            Imgproc.morphologyEx(small, bgSmall, Imgproc.MORPH_CLOSE, kernel)
-            Imgproc.GaussianBlur(bgSmall, bgSmall, Size(kBlur.toDouble(), kBlur.toDouble()), 0.0)
-            Imgproc.GaussianBlur(small, blurSmall, Size(kBlur.toDouble(), kBlur.toDouble()), 0.0)
-            Core.max(bgSmall, blurSmall, bgSmall)
-            Imgproc.resize(bgSmall, bgFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            // 双尺度光照场融合：中尺度贴紧锐利手影边缘，大尺度托底粗体标题，彻底消灭左上角灰云雾
+            Imgproc.morphologyEx(small, bgMid, Imgproc.MORPH_CLOSE, kernelMid)
+            Imgproc.GaussianBlur(bgMid, bgMid, Size(kMid.toDouble(), kMid.toDouble()), 0.0)
+            Imgproc.morphologyEx(small, bgBig, Imgproc.MORPH_CLOSE, kernelBig)
+            Imgproc.GaussianBlur(bgBig, bgBig, Size(kBig.toDouble(), kBig.toDouble()), 0.0)
+            Core.max(bgMid, bgBig, bgMax)
 
-            bgFull.convertTo(bgFloat, CvType.CV_32FC3)
+            bgMid.convertTo(bgMidF, CvType.CV_32FC3)
+            bgMax.convertTo(bgMaxF, CvType.CV_32FC3)
+            Core.addWeighted(bgMidF, 0.65, bgMaxF, 0.35, 0.0, bgSmallF)
+            Imgproc.resize(bgSmallF, bgFloat, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+
             if (strength < 0.999) {
                 val whiteMat = Mat(bgFloat.size(), CvType.CV_32FC3, Scalar(255.0, 255.0, 255.0))
                 try {
@@ -1613,20 +1620,24 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     whiteMat.release()
                 }
             }
-            Core.max(bgFloat, Scalar(30.0, 30.0, 30.0), bgFloat)
+            Core.max(bgFloat, Scalar(28.0, 28.0, 28.0), bgFloat)
             bgr.convertTo(srcFloat, CvType.CV_32FC3)
             Core.divide(srcFloat, bgFloat, divFloat, 255.0)
             divFloat.convertTo(out, CvType.CV_8UC3)
             return out
         } finally {
             small.release()
-            bgSmall.release()
-            blurSmall.release()
-            bgFull.release()
+            bgMid.release()
+            bgBig.release()
+            bgMax.release()
+            bgMidF.release()
+            bgMaxF.release()
+            bgSmallF.release()
             bgFloat.release()
             srcFloat.release()
             divFloat.release()
-            kernel.release()
+            kernelMid.release()
+            kernelBig.release()
         }
     }
 
