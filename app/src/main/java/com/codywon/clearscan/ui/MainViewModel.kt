@@ -12,6 +12,7 @@ import com.codywon.clearscan.data.PdfLayout
 import com.codywon.clearscan.data.PdfQuality
 import com.codywon.clearscan.data.QuadPoint
 import com.codywon.clearscan.engine.PdfExportHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -131,8 +132,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         toastMessage = "已完成 ${files.size} 页超清扫描"
                     )
                 }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(busyMessage = null, toastMessage = "扫描失败：${e.message}") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(busyMessage = null, toastMessage = "扫描失败：${e.message ?: e.javaClass.simpleName}") }
             }
         }
     }
@@ -156,8 +159,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         toastMessage = "已扫描 ${uris.size} 张图片"
                     )
                 }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(busyMessage = null, toastMessage = "导入失败：${e.message}") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(busyMessage = null, toastMessage = "导入失败：${e.message ?: e.javaClass.simpleName}") }
             }
         }
     }
@@ -177,8 +182,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(busyMessage = null, documents = repository.listDocuments())
                 }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(busyMessage = null, toastMessage = "渲染失败：${e.message}") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(busyMessage = null, toastMessage = "渲染失败：${e.message ?: e.javaClass.simpleName}") }
             }
         }
     }
@@ -213,8 +220,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         toastMessage = "已应用精准切边"
                     )
                 }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(busyMessage = null, toastMessage = "切边失败：${e.message}") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(busyMessage = null, toastMessage = "切边失败：${e.message ?: e.javaClass.simpleName}") }
             }
         }
     }
@@ -252,8 +261,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         toastMessage = "已同步滤镜至全部 $total 页"
                     )
                 }
-            } catch (e: Exception) {
-                _uiState.update { it.copy(busyMessage = null, toastMessage = "同步失败：${e.message}") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                _uiState.update { it.copy(busyMessage = null, toastMessage = "同步失败：${e.message ?: e.javaClass.simpleName}") }
             }
         }
     }

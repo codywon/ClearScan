@@ -84,7 +84,7 @@ class DocumentRepository(
         val createdPages = mutableListOf<ScanPage>()
         imageFiles.forEachIndexed { idx, srcFile ->
             onProgress?.invoke(idx + 1, imageFiles.size)
-            val bmp = engine.decodeOrientedBitmapFromFile(srcFile, maxLongSide = 4096) ?: return@forEachIndexed
+            val bmp = engine.decodeOrientedBitmapFromFile(srcFile, maxLongSide = 3200) ?: return@forEachIndexed
             try {
                 createdPages += ingestBitmap(bmp, initialOptions)
             } finally {
@@ -103,7 +103,7 @@ class DocumentRepository(
         val createdPages = mutableListOf<ScanPage>()
         uris.forEachIndexed { idx, uri ->
             onProgress?.invoke(idx + 1, uris.size)
-            val bmp = engine.decodeOrientedBitmapFromUri(context, uri, maxLongSide = 4096) ?: return@forEachIndexed
+            val bmp = engine.decodeOrientedBitmapFromUri(context, uri, maxLongSide = 3200) ?: return@forEachIndexed
             try {
                 createdPages += ingestBitmap(bmp, initialOptions)
             } finally {
@@ -184,7 +184,7 @@ class DocumentRepository(
         val currentDoc = getDocument(docId) ?: return null
         val page = currentDoc.pages.firstOrNull { it.id == pageId } ?: return null
         val origFile = originalFile(pageId)
-        val origBmp = engine.decodeOrientedBitmapFromFile(origFile, maxLongSide = 4096) ?: return null
+        val origBmp = engine.decodeOrientedBitmapFromFile(origFile, maxLongSide = 3200) ?: return null
 
         val targetQuad = newQuad ?: page.quad
         val targetOpts = newOptions ?: page.options
