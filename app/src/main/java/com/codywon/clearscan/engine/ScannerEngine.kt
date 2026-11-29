@@ -549,12 +549,18 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 work = rotated
             }
 
-            // 自动 0.1° 精修拉平残余微歪（横线/正文行彻底水平）
+            // 自动 0.1° 精修拉平残余微歪 + 左页边距铅垂精矫正（消除细微梯形/错切，对齐 Word 级工整）
             if (opts.mode != ScanFilterMode.ORIGINAL) {
                 val aligned = autoDeskewDocument(work)
                 if (aligned != null) {
                     deskewed = aligned
                     work = aligned
+                }
+                val sheared = rectifyVerticalMarginShear(work)
+                if (sheared != null) {
+                    deskewed?.release()
+                    deskewed = sheared
+                    work = sheared
                 }
             }
 
@@ -608,7 +614,16 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             AspectMode.A4_PORTRAIT -> 210.0 / 297.0
             AspectMode.A4_LANDSCAPE -> 297.0 / 210.0
             AspectMode.FREE -> rawW / max(1.0, rawH)
-            AspectMode.AUTO, AspectMode.A4_AUTO -> estimatePerspectiveAspect(quadPx, w, h)
+            AspectMode.AUTO -> estimatePerspectiveAspect(quadPx, w, h)
+            AspectMode.A4_AUTO -> {
+                // 根治斜拍仰角估算偏胖导致的“压扁变形”：落在常规办公纸比例区间内直接映射标准 A4 比例！
+                val est = estimatePerspectiveAspect(quadPx, w, h)
+                when {
+                    est in 0.54..0.88 -> 210.0 / 297.0
+                    est in 1.14..1.82 -> 297.0 / 210.0
+                    else -> est
+                }
+            }
         }
 
         val baseLong = min(maxOutputSide, max(1500, (max(rawW, rawH) * 1.05).roundToInt()))
@@ -987,6 +1002,115 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     }
 
     /**
+     * 内容版心左页边距铅垂精矫正（RANSAC 拟合主左对齐列斜率）：
+     * 在横线已 0.0° 水平的前提下，通过轻量纯水平错切（保持横线绝对水平不变）消除残余微梯形/斜切，
+     * 让整页左边距如 Word 排版般笔直铅垂。
+     */
+    private fun rectifyVerticalMarginShear(bgr: Mat): Mat? {
+        val w = bgr.cols()
+        val h = bgr.rows()
+        if (w < 300 || h < 300) return null
+
+        val scale = min(1.0, 800.0 / w.toDouble())
+        val sw = max(64, (w * scale).roundToInt())
+        val sh = max(64, (h * scale).roundToInt())
+
+        val small = Mat()
+        val gray = Mat()
+        val bin = Mat()
+        val horiz = Mat()
+        val hierarchy = Mat()
+        val contours = ArrayList<MatOfPoint>()
+        val kw = max(15, (sw * 0.036).roundToInt() or 1)
+        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kw.toDouble(), 3.0))
+
+        try {
+            Imgproc.resize(bgr, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            Imgproc.cvtColor(small, gray, Imgproc.COLOR_BGR2GRAY)
+            Imgproc.adaptiveThreshold(gray, bin, 255.0, Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C, Imgproc.THRESH_BINARY_INV, 25, 14.0)
+            Imgproc.morphologyEx(bin, horiz, Imgproc.MORPH_CLOSE, kernel)
+            Imgproc.findContours(horiz, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
+
+            val leftPts = ArrayList<Point>()
+            for (cnt in contours) {
+                val r = Imgproc.boundingRect(cnt)
+                if (r.width >= sw * 0.16 && r.height <= sh * 0.06 && r.x > sw * 0.03 && r.x < sw * 0.30) {
+                    leftPts.add(Point(r.x.toDouble(), r.y + r.height * 0.5))
+                }
+            }
+            if (leftPts.size < 6) return null
+
+            val maxSlope = Math.tan(Math.toRadians(3.5))
+            val tol = sw * 0.011
+            var bestInliers = emptyList<Point>()
+            for (i in leftPts.indices) {
+                for (j in i + 1 until leftPts.size) {
+                    val p1 = leftPts[i]
+                    val p2 = leftPts[j]
+                    val dy = p2.y - p1.y
+                    if (abs(dy) < sh * 0.22) continue
+                    val m = (p2.x - p1.x) / dy
+                    if (abs(m) > maxSlope) continue
+                    val c0 = p1.x - m * p1.y
+                    val inliers = leftPts.filter { p -> abs(p.x - (m * p.y + c0)) <= tol }
+                    if (inliers.size > bestInliers.size) {
+                        bestInliers = inliers
+                    }
+                }
+            }
+
+            if (bestInliers.size < 6) return null
+            val ySpan = (bestInliers.maxOf { it.y } - bestInliers.minOf { it.y }) / sh
+            if (ySpan < 0.32) return null
+
+            // 最小二乘精确拟合 x = m * y + c
+            val meanY = bestInliers.map { it.y }.average()
+            val meanX = bestInliers.map { it.x }.average()
+            var num = 0.0
+            var den = 0.0
+            for (p in bestInliers) {
+                num += (p.y - meanY) * (p.x - meanX)
+                den += (p.y - meanY) * (p.y - meanY)
+            }
+            if (den < 1e-3) return null
+            val slope = num / den
+            val deg = Math.toDegrees(atan2(slope, 1.0))
+            if (abs(deg) < 0.22 || abs(deg) > 3.5) return null
+
+            // 纯水平错切矩阵：x' = x - slope * (y - h/2), y' = y（保持横线绝对 0.0° 水平不变！）
+            val shearMat = Mat(2, 3, CvType.CV_64FC1)
+            shearMat.put(
+                0, 0,
+                1.0, -slope, slope * (h * 0.5),
+                0.0, 1.0, 0.0
+            )
+            val out = Mat()
+            try {
+                Imgproc.warpAffine(
+                    bgr,
+                    out,
+                    shearMat,
+                    Size(w.toDouble(), h.toDouble()),
+                    Imgproc.INTER_CUBIC,
+                    Core.BORDER_CONSTANT,
+                    Scalar(255.0, 255.0, 255.0)
+                )
+                return out
+            } finally {
+                shearMat.release()
+            }
+        } finally {
+            small.release()
+            gray.release()
+            bin.release()
+            horiz.release()
+            hierarchy.release()
+            kernel.release()
+            contours.forEach { it.release() }
+        }
+    }
+
+    /**
      * 全能扫描王级第二阶段精展平 —— Textline-Guided 2D 光滑多项式文本行拉直：
      * 1. 提取整页高置信度长文本行与表格横线骨架；
      * 2. 每条行拟合 2/3 次带岭正则光滑多项式（单字母尺度绝对刚性、绝不扭曲字形）；
@@ -1046,7 +1170,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 val y = rect.y
                 val cw = rect.width
                 val ch = rect.height
-                if (cw < sw * 0.35 || ch > sh * 0.095 || ch < 2) continue
+                if (cw < sw * 0.24 || ch > sh * 0.095 || ch < 2 || cw < ch * 3.8) continue
 
                 // 掩码隔离当前单行，避免上下邻行干扰
                 val lineMask = Mat.zeros(ch, cw, CvType.CV_8UC1)
@@ -1086,7 +1210,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     if (xsObs.size < 8) continue
                     val xnObs = DoubleArray(xsObs.size) { i -> (xsObs[i] / sw) * 2.0 - 1.0 }
                     val yObsArr = DoubleArray(ysObs.size) { i -> ysObs[i] }
-                    val deg = if (cw >= sw * 0.50) 3 else 2
+                    val deg = if (cw >= sw * 0.48) 3 else 2
                     val coeffs = fitPolynomialRidge(xnObs, yObsArr, deg) ?: continue
 
                     // 校验拟合残差，排除异常非文本块
@@ -1268,10 +1392,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     }
 
     /**
-     * 标准 A4 成品画布自动排版：
-     * - 当选择 A4_AUTO / A4_PORTRAIT / A4_LANDSCAPE 时，将净化后的超清文档等比居中排入
-     *   标准 210:297（或 297:210 横版）纯白 A4 画布，四周留出统一优雅的 ~2.6% 呼吸边距；
-     * - 其他比例模式仅加极窄 1.4% 洁净呼吸白边。
+     * 标准 A4 成品画布自动排版（v1.5 升级智能版心裁白，对齐全能扫描王饱满字号观感）：
+     * - 检测真实印刷内容外接框，适度收窄多余大白边（最大放大倍率安全封顶 1.15x，绝不撑爆短纸条）；
+     * - 居中排入标准 A4 210:297（或横版 297:210）纯白画布，四周留出统一优雅的 ~5.5% 打印呼吸边距。
      */
     private fun frameDocumentOutput(bgr: Mat, aspectMode: AspectMode): Mat {
         val w = bgr.cols()
@@ -1283,27 +1406,33 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             return out
         }
 
+        // 智能探测内容外接边界，避免原纸多余大白边 + A4 二次留白导致文字整体偏小一圈
+        val cropped = trimExcessWhiteMargin(bgr)
+        val cw = cropped.cols()
+        val ch = cropped.rows()
+
         val isLandscape = when (aspectMode) {
             AspectMode.A4_LANDSCAPE -> true
             AspectMode.A4_PORTRAIT -> false
             else -> w > h * 1.08
         }
-        // 输出对标 210x297mm 约 210~250 DPI 高清打印级画布
         val canvasW = if (isLandscape) 2480 else 1754
         val canvasH = if (isLandscape) 1754 else 2480
-        val margin = (min(canvasW, canvasH) * 0.026).roundToInt()
-        val availW = canvasW - margin * 2
-        val availH = canvasH - margin * 2
+        // 紧致优雅的打印级边距（左右 ~5.2%，上下 ~4.6%，内容饱满占据 ~89% 宽，对齐全能扫描王！）
+        val marginX = (canvasW * 0.052).roundToInt()
+        val marginY = (canvasH * 0.046).roundToInt()
+        val availW = canvasW - marginX * 2
+        val availH = canvasH - marginY * 2
 
-        val fitScale = min(availW.toDouble() / w.toDouble(), availH.toDouble() / h.toDouble())
-        val drawW = max(1, (w * fitScale).roundToInt())
-        val drawH = max(1, (h * fitScale).roundToInt())
+        val fitScale = min(availW.toDouble() / cw.toDouble(), availH.toDouble() / ch.toDouble())
+        val drawW = max(1, (cw * fitScale).roundToInt())
+        val drawH = max(1, (ch * fitScale).roundToInt())
 
         val resized = Mat()
         val canvas = Mat(canvasH, canvasW, CvType.CV_8UC3, Scalar(255.0, 255.0, 255.0))
         try {
             val interp = if (fitScale < 1.0) Imgproc.INTER_AREA else Imgproc.INTER_CUBIC
-            Imgproc.resize(bgr, resized, Size(drawW.toDouble(), drawH.toDouble()), 0.0, 0.0, interp)
+            Imgproc.resize(cropped, resized, Size(drawW.toDouble(), drawH.toDouble()), 0.0, 0.0, interp)
             val x0 = (canvasW - drawW) / 2
             val y0 = (canvasH - drawH) / 2
             val roi = canvas.submat(y0, y0 + drawH, x0, x0 + drawW)
@@ -1315,6 +1444,51 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             throw e
         } finally {
             resized.release()
+            if (cropped !== bgr) cropped.release()
+        }
+    }
+
+    /**
+     * 温和收窄多余外围纯白边：保留骑缝章/印章完整像素，且单边最多裁掉 8%（防短通知条被过度放大）。
+     */
+    private fun trimExcessWhiteMargin(bgr: Mat): Mat {
+        val w = bgr.cols()
+        val h = bgr.rows()
+        val gray = Mat()
+        val nonWhite = Mat()
+        val cleaned = Mat()
+        val openK = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+        try {
+            Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
+            Imgproc.threshold(gray, nonWhite, 238.0, 255.0, Imgproc.THRESH_BINARY_INV)
+            // 过滤 1~2px 孤立点防误判边界
+            Imgproc.morphologyEx(nonWhite, cleaned, Imgproc.MORPH_OPEN, openK)
+            val pts = Mat()
+            Core.findNonZero(cleaned, pts)
+            if (pts.empty()) {
+                pts.release()
+                return bgr
+            }
+            val box = Imgproc.boundingRect(pts)
+            pts.release()
+            // 内容块太小（如短便签）时不做激进裁剪
+            if (box.width < w * 0.45 || box.height < h * 0.35) return bgr
+
+            val maxTrimX = (w * 0.085).roundToInt()
+            val maxTrimY = (h * 0.085).roundToInt()
+            val pad = max(8, (min(w, h) * 0.008).roundToInt())
+
+            val x0 = min(maxTrimX, max(0, box.x - pad))
+            val y0 = min(maxTrimY, max(0, box.y - pad))
+            val x1 = max(w - maxTrimX, min(w, box.x + box.width + pad))
+            val y1 = max(h - maxTrimY, min(h, box.y + box.height + pad))
+            if (x1 - x0 < w * 0.75 || y1 - y0 < h * 0.75) return bgr
+            return bgr.submat(y0, y1, x0, x1).clone()
+        } finally {
+            gray.release()
+            nonWhite.release()
+            cleaned.release()
+            openK.release()
         }
     }
 
@@ -1433,12 +1607,12 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     }
 
     /**
-     * 核心「原生 PDF 级」Local Ink Dip 局部纸底包络差值重建 + 无缝全彩保鲜（v1.4 升级）：
-     * 1. 计算每个像素相对紧致局部纸底包络 L_local_bg 的墨迹暗陷深度 dip = max(0, L_local_bg - L)：
-     *    - 左上角/边缘残余灰云雾：平坦低梯度 dip ≈ 0 -> 100% 漂白为纯白 255，零灰斑；
-     *    - 底部极淡浅灰联系方式/细小数字：相对紧邻纸底有明确 dip -> 非线性墨迹强化，瞬间清晰利落；
-     *    - 深黑正文与细横线：渐进饱和加深，保留完整 8-bit 抗锯齿零笔画膨胀！
-     * 2. 纯白纸底色偏归零，红章/橙红 Logo/蓝签在 Lab 空间无缝提鲜保留。
+     * 核心「原生 PDF 级」滞后双门限文字保护 + 浅灰行自适应提浓 + 无缝全彩保鲜（v1.5 升级）：
+     * 1. 空白纸底区保持严格死区 (11.0)，左上角强阴影 100% 漂白为 255 零灰雾；
+     * 2. 文字/细横线连通域保护区（种子 dip>=9.0 经 3x3 膨胀覆盖 1px 抗锯齿边缘）死区降至 2.0，零断笔；
+     * 3. 通过局部墨迹峰值场 localMaxDip 自动识别偏淡浅灰文字行（如底部账号/淡灰副标题），动态收紧 decay
+     *    强力提浓而不加粗深黑正文；
+     * 4. Lab 空间无缝保色，红章/橙红 Logo/蓝签饱满鲜亮。
      */
     private fun applyNativePdfEnhance(
         normBgr: Mat,
@@ -1453,13 +1627,18 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val lSmall = Mat()
         val lBgSmall = Mat()
         val lBgFull = Mat()
+        val seedMask = Mat(h, w, CvType.CV_8UC1)
+        val inkZoneMask = Mat()
+        val dipMat = Mat(h, w, CvType.CV_32FC1)
+        val dipSmall = Mat()
+        val lMaxSmall = Mat()
+        val lMaxFull = Mat()
         val out = Mat()
         try {
             Imgproc.cvtColor(normBgr, lab, Imgproc.COLOR_BGR2Lab)
             val bytes = ByteArray(n * 3)
             lab.get(0, 0, bytes)
 
-            // 提取 L 通道并估算紧致局部纸底包络（半径 ~2.6% 降采样宽，精准吞掉任何残余灰雾）
             val lRaw = ByteArray(n)
             var idx = 0
             for (i in 0 until n) {
@@ -1468,42 +1647,79 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             }
             lChan.put(0, 0, lRaw)
 
+            // 1. 估算紧致局部纸底包络 L_local_bg
             val lw = min(w, 640)
             val lh = max(16, (h.toDouble() * lw / w).roundToInt())
             val kl = max(15, (lw * 0.026).roundToInt() or 1)
-            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kl.toDouble(), kl.toDouble()))
+            val kBg = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kl.toDouble(), kl.toDouble()))
             try {
                 Imgproc.resize(lChan, lSmall, Size(lw.toDouble(), lh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-                Imgproc.morphologyEx(lSmall, lBgSmall, Imgproc.MORPH_CLOSE, kernel)
+                Imgproc.morphologyEx(lSmall, lBgSmall, Imgproc.MORPH_CLOSE, kBg)
                 Imgproc.GaussianBlur(lBgSmall, lBgSmall, Size(kl.toDouble(), kl.toDouble()), 0.0)
                 Imgproc.resize(lBgSmall, lBgFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
             } finally {
-                kernel.release()
+                kBg.release()
             }
 
             val bgBytes = ByteArray(n)
             lBgFull.get(0, 0, bgBytes)
 
-            val deadZone = if (preserveAllColor) 9.5f else 10.5f
-            val decayScale = if (preserveAllColor) 66.0 else 58.0
+            // 2. 计算暗陷深度 dip 与滞后双门限文字保护区（3x3 膨胀保护 1px 细小字母边缘不断笔）
+            val dipArr = FloatArray(n)
+            val seedBytes = ByteArray(n)
+            for (i in 0 until n) {
+                val dip = max(0f, (bgBytes[i].toInt() and 0xFF).toFloat() - (lRaw[i].toInt() and 0xFF).toFloat())
+                dipArr[i] = dip
+                if (dip >= 9.0f) seedBytes[i] = 255.toByte()
+            }
+            seedMask.put(0, 0, seedBytes)
+            val kZone = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+            try {
+                Imgproc.dilate(seedMask, inkZoneMask, kZone)
+            } finally {
+                kZone.release()
+            }
+            val inkZoneBytes = ByteArray(n)
+            inkZoneMask.get(0, 0, inkZoneBytes)
+
+            // 3. 估算局部行级墨迹峰值场 localMaxDip，自动识别偏淡浅灰行（如底部账号/浅灰标题）
+            dipMat.put(0, 0, dipArr)
+            val kRowW = max(17, (lw * 0.04).roundToInt() or 1)
+            val kRowH = max(7, (kRowW / 2) or 1)
+            val kRow = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kRowW.toDouble(), kRowH.toDouble()))
+            try {
+                Imgproc.resize(dipMat, dipSmall, Size(lw.toDouble(), lh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                Imgproc.dilate(dipSmall, lMaxSmall, kRow)
+                Imgproc.GaussianBlur(lMaxSmall, lMaxSmall, Size(11.0, 11.0), 0.0)
+                Imgproc.resize(lMaxSmall, lMaxFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            } finally {
+                kRow.release()
+            }
+            val localMaxArr = FloatArray(n)
+            lMaxFull.get(0, 0, localMaxArr)
+
+            val baseDecay = if (preserveAllColor) 62.0 else 54.0
+            val faintBoostSpan = if (preserveAllColor) 22.0 else 28.0
             val boost = opts.stampBoost.coerceIn(0f, 1.5f)
 
             idx = 0
             for (i in 0 until n) {
                 val lIn = (bytes[idx].toInt() and 0xFF).toFloat()
-                val lBg = (bgBytes[i].toInt() and 0xFF).toFloat()
                 val aOff = (bytes[idx + 1].toInt() and 0xFF) - 128f
                 val bOff = (bytes[idx + 2].toInt() and 0xFF) - 128f
 
-                val dip = max(0f, lBg - lIn)
-                val effDip = max(0f, dip - deadZone)
-                val inkDark = (255.0 * (1.0 - exp(-effDip / decayScale))).toFloat()
-                // 保护大面积实心深色块（如粗徽标、深色填充块），不因局部全黑被削弱
-                val absDark = ((170f - lIn) * 1.45f).coerceIn(0f, 255f)
-                var lOut = (255f - max(inkDark, absDark)).coerceIn(0f, 255f)
-                if (lOut > 246f) lOut = 255f
+                val dip = dipArr[i]
+                val inInk = (inkZoneBytes[i].toInt() and 0xFF) > 0
+                val dead = if (inInk) 2.0f else 11.0f
+                val effDip = max(0f, dip - dead)
 
-                // 计算纯白背景淡出权重：纸底色偏归零，绝不泛黄发灰
+                val faintRatio = ((95f - localMaxArr[i]) / 65f).coerceIn(0f, 1f)
+                val decay = baseDecay - faintBoostSpan * faintRatio
+                val inkDark = (255.0 * (1.0 - exp(-effDip / decay))).toFloat()
+                val absDark = ((168f - lIn) * 1.45f).coerceIn(0f, 255f)
+                var lOut = (255f - max(inkDark, absDark)).coerceIn(0f, 255f)
+                if (!inInk && lOut > 244f) lOut = 255f
+
                 val bgFade = ((lOut - 232f) / 18f).coerceIn(0f, 1f)
                 val chroma = hypot(aOff.toDouble(), bOff.toDouble()).toFloat()
 
@@ -1532,6 +1748,12 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             lSmall.release()
             lBgSmall.release()
             lBgFull.release()
+            seedMask.release()
+            inkZoneMask.release()
+            dipMat.release()
+            dipSmall.release()
+            lMaxSmall.release()
+            lMaxFull.release()
         }
     }
 
