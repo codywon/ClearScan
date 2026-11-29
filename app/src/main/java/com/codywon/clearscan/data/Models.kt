@@ -21,14 +21,15 @@ enum class ScanFilterMode(
 }
 
 enum class AspectMode(val id: String, val label: String) {
-    AUTO("auto", "智能比例"),
+    A4_AUTO("a4_auto", "智能 A4 成品"),
+    AUTO("auto", "原比例透视"),
     A4_PORTRAIT("a4_portrait", "A4 竖版"),
     A4_LANDSCAPE("a4_landscape", "A4 横版"),
     FREE("free", "自由切边");
 
     companion object {
         fun fromId(id: String?): AspectMode =
-            entries.firstOrNull { it.id == id } ?: AUTO
+            entries.firstOrNull { it.id == id } ?: A4_AUTO
     }
 }
 
@@ -53,14 +54,14 @@ data class QuadPoint(
 @Immutable
 data class EnhanceOptions(
     val modeId: String = ScanFilterMode.SUPER_HD.id,
-    val dewarp: Boolean = false,
+    val dewarp: Boolean = true,
     val rotation: Int = 0,
     val brightness: Int = 0,          // -40..40
     val contrast: Float = 1.0f,       // 0.5..2.0
     val sharpness: Float = 1.0f,      // 0.0..2.0
     val shadowRemoval: Float = 0.85f, // 0.0..1.0
     val stampBoost: Float = 1.0f,     // 0.0..1.5
-    val aspectModeId: String = AspectMode.AUTO.id
+    val aspectModeId: String = AspectMode.A4_AUTO.id
 ) {
     val mode: ScanFilterMode get() = ScanFilterMode.fromId(modeId)
     val aspectMode: AspectMode get() = AspectMode.fromId(aspectModeId)

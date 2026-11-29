@@ -558,9 +558,21 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
 
+            // 第二阶段精展平：基于全页文本行基线与水平分隔线的 2D 光滑多项式拉直，彻底消除弧形与波浪文字！
+            var textlineMat: Mat? = null
+            if (opts.dewarp) {
+                val straightened = textlineGuidedDewarp2D(work)
+                if (straightened != null) {
+                    textlineMat = straightened
+                    work = straightened
+                    dewarpEngine = if (dewarpEngine == "uvdoc_onnx") "uvdoc+textline" else "textline_2d"
+                }
+            }
+
             enhanced = enhanceDocumentMat(work, opts)
             val warpedBmp = bgrMatToBitmap(work)
             val processedBmp = bgrMatToBitmap(enhanced)
+            textlineMat?.release()
             val elapsed = (SystemClock.elapsedRealtime() - t0).toInt()
             return ScanPipelineResult(
                 warped = warpedBmp,
@@ -596,7 +608,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             AspectMode.A4_PORTRAIT -> 210.0 / 297.0
             AspectMode.A4_LANDSCAPE -> 297.0 / 210.0
             AspectMode.FREE -> rawW / max(1.0, rawH)
-            AspectMode.AUTO -> estimatePerspectiveAspect(quadPx, w, h)
+            AspectMode.AUTO, AspectMode.A4_AUTO -> estimatePerspectiveAspect(quadPx, w, h)
         }
 
         val baseLong = min(maxOutputSide, max(1500, (max(rawW, rawH) * 1.05).roundToInt()))
@@ -975,22 +987,335 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     }
 
     /**
-     * 添加极克制的纯净白底呼吸边距（约 1.2%），呈现商业级扫描文档观感。
+     * 全能扫描王级第二阶段精展平 —— Textline-Guided 2D 光滑多项式文本行拉直：
+     * 1. 提取整页高置信度长文本行与表格横线骨架；
+     * 2. 每条行拟合 2/3 次带岭正则光滑多项式（单字母尺度绝对刚性、绝不扭曲字形）；
+     * 3. 沿页面纵向分段线性插值构造全局 2D 连续垂直拉直位移场；
+     * 4. 若全页最大弯曲 < 2.0px（原本已笔直），直接零重采样返回 null 保留 100% 原始锐度；
+     * 5. 否则单次 INTER_CUBIC remap 将弧形/波浪文字拉至直尺级工整水平！
      */
-    private fun addSubtleWhiteMargin(bgr: Mat): Mat {
-        val pad = max(14, (min(bgr.cols(), bgr.rows()) * 0.014).roundToInt())
-        val out = Mat()
-        Core.copyMakeBorder(
-            bgr,
-            out,
-            pad,
-            pad,
-            pad,
-            pad,
-            Core.BORDER_CONSTANT,
-            Scalar(255.0, 255.0, 255.0)
-        )
-        return out
+    private fun textlineGuidedDewarp2D(bgr: Mat): Mat? {
+        val w = bgr.cols()
+        val h = bgr.rows()
+        if (w < 240 || h < 240) return null
+
+        val scale = min(1.0, 900.0 / w.toDouble())
+        val sw = max(64, (w * scale).roundToInt())
+        val sh = max(64, (h * scale).roundToInt())
+
+        val small = Mat()
+        val gray = Mat()
+        val bin = Mat()
+        val horiz = Mat()
+        val hierarchy = Mat()
+        val contours = ArrayList<MatOfPoint>()
+        val kw = max(21, (sw * 0.048).roundToInt() or 1)
+        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kw.toDouble(), 5.0))
+
+        try {
+            Imgproc.resize(bgr, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            Imgproc.cvtColor(small, gray, Imgproc.COLOR_BGR2GRAY)
+            Imgproc.adaptiveThreshold(
+                gray,
+                bin,
+                255.0,
+                Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+                Imgproc.THRESH_BINARY_INV,
+                25,
+                14.0
+            )
+            // 清掉最外 2% 防止黑边干扰行提取
+            val mx = max(2, (sw * 0.02).toInt())
+            val my = max(2, (sh * 0.02).toInt())
+            bin.submat(0, my, 0, sw).setTo(Scalar(0.0))
+            bin.submat(sh - my, sh, 0, sw).setTo(Scalar(0.0))
+            bin.submat(0, sh, 0, mx).setTo(Scalar(0.0))
+            bin.submat(0, sh, sw - mx, sw).setTo(Scalar(0.0))
+
+            Imgproc.morphologyEx(bin, horiz, Imgproc.MORPH_CLOSE, kernel)
+            Imgproc.findContours(horiz, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
+
+            val nCols = 32
+            val xsGrid = DoubleArray(nCols) { c -> c.toDouble() * (sw - 1) / (nCols - 1) }
+            val xnGrid = DoubleArray(nCols) { c -> (xsGrid[c] / sw) * 2.0 - 1.0 }
+            val records = ArrayList<Pair<Double, DoubleArray>>() // (yNorm, dyCurveFullPx)
+
+            for (cnt in contours) {
+                val rect = Imgproc.boundingRect(cnt)
+                val x = rect.x
+                val y = rect.y
+                val cw = rect.width
+                val ch = rect.height
+                if (cw < sw * 0.35 || ch > sh * 0.095 || ch < 2) continue
+
+                // 掩码隔离当前单行，避免上下邻行干扰
+                val lineMask = Mat.zeros(ch, cw, CvType.CV_8UC1)
+                val shiftedPts = cnt.toArray().map { Point(it.x - x, it.y - y) }.toTypedArray()
+                val shiftedCnt = MatOfPoint(*shiftedPts)
+                val roiBin = bin.submat(y, y + ch, x, x + cw)
+                val roiFg = Mat()
+                try {
+                    Imgproc.drawContours(lineMask, listOf(shiftedCnt), -1, Scalar(255.0), -1)
+                    Core.bitwise_and(roiBin, lineMask, roiFg)
+
+                    val fgBytes = ByteArray(cw * ch)
+                    roiFg.get(0, 0, fgBytes)
+
+                    val xsObs = ArrayList<Double>()
+                    val ysObs = ArrayList<Double>()
+                    val step = max(8, cw / 32)
+                    var col = 0
+                    while (col <= cw - step) {
+                        val ysSlice = ArrayList<Int>()
+                        for (ry in 0 until ch) {
+                            val rowOff = ry * cw
+                            for (rx in col until col + step) {
+                                if ((fgBytes[rowOff + rx].toInt() and 0xFF) > 0) {
+                                    ysSlice.add(ry)
+                                }
+                            }
+                        }
+                        if (ysSlice.size >= 2) {
+                            ysSlice.sort()
+                            xsObs.add(x + col + step * 0.5)
+                            ysObs.add(y + ysSlice[ysSlice.size / 2].toDouble())
+                        }
+                        col += step
+                    }
+
+                    if (xsObs.size < 8) continue
+                    val xnObs = DoubleArray(xsObs.size) { i -> (xsObs[i] / sw) * 2.0 - 1.0 }
+                    val yObsArr = DoubleArray(ysObs.size) { i -> ysObs[i] }
+                    val deg = if (cw >= sw * 0.50) 3 else 2
+                    val coeffs = fitPolynomialRidge(xnObs, yObsArr, deg) ?: continue
+
+                    // 校验拟合残差，排除异常非文本块
+                    val resids = DoubleArray(xnObs.size) { i ->
+                        abs(yObsArr[i] - evalPoly(coeffs, xnObs[i]))
+                    }.apply { sort() }
+                    val medResid = resids[resids.size / 2]
+                    if (medResid > max(3.5, ch * 0.25)) continue
+
+                    val sortedY = yObsArr.sortedArray()
+                    val yBase = sortedY[sortedY.size / 2]
+                    val lx = xsObs.first()
+                    val rx = xsObs.last()
+                    val lv = evalPoly(coeffs, (lx / sw) * 2.0 - 1.0) - yBase
+                    val rv = evalPoly(coeffs, (rx / sw) * 2.0 - 1.0) - yBase
+
+                    var maxAbsDy = 0.0
+                    val dyFull = DoubleArray(nCols) { c ->
+                        val raw = when {
+                            xsGrid[c] < lx -> lv
+                            xsGrid[c] > rx -> rv
+                            else -> evalPoly(coeffs, xnGrid[c]) - yBase
+                        }
+                        maxAbsDy = max(maxAbsDy, abs(raw))
+                        raw / scale
+                    }
+                    if (maxAbsDy > sh * 0.065) continue
+                    records.add((yBase / sh) to dyFull)
+                } finally {
+                    lineMask.release()
+                    shiftedCnt.release()
+                    roiBin.release()
+                    roiFg.release()
+                }
+            }
+
+            if (records.size < 2) return null
+            records.sortBy { it.first }
+
+            // 沿页面纵向分段线性插值到 (nRows=32, nCols=32) 网格
+            val nRows = 32
+            val gridDy = FloatArray(nRows * nCols)
+            var globalMaxAbs = 0f
+            for (r in 0 until nRows) {
+                val yn = r.toDouble() / (nRows - 1)
+                val rowOff = r * nCols
+                val firstY = records.first().first
+                val lastY = records.last().first
+                for (c in 0 until nCols) {
+                    val v = when {
+                        yn <= firstY -> records.first().second[c]
+                        yn >= lastY -> records.last().second[c]
+                        else -> {
+                            var hi = 1
+                            while (hi < records.size - 1 && records[hi].first < yn) hi++
+                            val lo = hi - 1
+                            val y0 = records[lo].first
+                            val y1 = records[hi].first
+                            val t = if (abs(y1 - y0) < 1e-6) 0.0 else (yn - y0) / (y1 - y0)
+                            records[lo].second[c] * (1.0 - t) + records[hi].second[c] * t
+                        }
+                    }.toFloat()
+                    gridDy[rowOff + c] = v
+                    globalMaxAbs = max(globalMaxAbs, abs(v))
+                }
+            }
+
+            // 全页弯曲不足 2.0px 时无需重采样，100% 保持原像素锐利度
+            if (globalMaxAbs < 2.0f) return null
+
+            // 精确 align_corners 双线性插值生成全图 mapX / mapY（零三次过冲！）
+            val mapX = Mat(h, w, CvType.CV_32FC1)
+            val mapY = Mat(h, w, CvType.CV_32FC1)
+            val mxArr = FloatArray(w * h)
+            val myArr = FloatArray(w * h)
+            val rowScale = (nRows - 1).toFloat() / max(1, h - 1).toFloat()
+            val colScale = (nCols - 1).toFloat() / max(1, w - 1).toFloat()
+
+            for (y in 0 until h) {
+                val fy = y * rowScale
+                val y0 = fy.toInt().coerceIn(0, nRows - 2)
+                val y1 = y0 + 1
+                val wy = fy - y0
+                val gRow0 = y0 * nCols
+                val gRow1 = y1 * nCols
+                val outRow = y * w
+                for (x in 0 until w) {
+                    val fx = x * colScale
+                    val x0 = fx.toInt().coerceIn(0, nCols - 2)
+                    val x1 = x0 + 1
+                    val wx = fx - x0
+                    val dy = gridDy[gRow0 + x0] * (1f - wx) * (1f - wy) +
+                        gridDy[gRow0 + x1] * wx * (1f - wy) +
+                        gridDy[gRow1 + x0] * (1f - wx) * wy +
+                        gridDy[gRow1 + x1] * wx * wy
+                    mxArr[outRow + x] = x.toFloat()
+                    myArr[outRow + x] = (y + dy).coerceIn(0f, (h - 1).toFloat())
+                }
+            }
+            mapX.put(0, 0, mxArr)
+            mapY.put(0, 0, myArr)
+            val out = Mat()
+            try {
+                Imgproc.remap(bgr, out, mapX, mapY, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
+                return out
+            } catch (e: Exception) {
+                out.release()
+                throw e
+            } finally {
+                mapX.release()
+                mapY.release()
+            }
+        } finally {
+            small.release()
+            gray.release()
+            bin.release()
+            horiz.release()
+            hierarchy.release()
+            kernel.release()
+            contours.forEach { it.release() }
+        }
+    }
+
+    /**
+     * 带微量岭正则的最小二乘多项式拟合（解 (deg+1)x(deg+1) 正规方程，稳定且无外部依赖）。
+     */
+    private fun fitPolynomialRidge(xs: DoubleArray, ys: DoubleArray, deg: Int): DoubleArray? {
+        val m = deg + 1
+        val a = Array(m) { DoubleArray(m) }
+        val b = DoubleArray(m)
+        for (i in xs.indices) {
+            val x = xs[i]
+            val y = ys[i]
+            val pows = DoubleArray(2 * deg + 1)
+            pows[0] = 1.0
+            for (p in 1 until pows.size) pows[p] = pows[p - 1] * x
+            for (r in 0 until m) {
+                b[r] += pows[r] * y
+                for (c in 0 until m) {
+                    a[r][c] += pows[r + c]
+                }
+            }
+        }
+        // 微量岭正则防病态矩阵
+        for (d in 1 until m) a[d][d] += 1e-4
+
+        // 列主元高斯消元
+        for (col in 0 until m) {
+            var pivot = col
+            for (r in col + 1 until m) {
+                if (abs(a[r][col]) > abs(a[pivot][col])) pivot = r
+            }
+            if (abs(a[pivot][col]) < 1e-9) return null
+            if (pivot != col) {
+                val tmpRow = a[col]; a[col] = a[pivot]; a[pivot] = tmpRow
+                val tmpB = b[col]; b[col] = b[pivot]; b[pivot] = tmpB
+            }
+            val div = a[col][col]
+            for (c in col until m) a[col][c] /= div
+            b[col] /= div
+            for (r in 0 until m) {
+                if (r == col) continue
+                val f = a[r][col]
+                for (c in col until m) a[r][c] -= f * a[col][c]
+                b[r] -= f * b[col]
+            }
+        }
+        return b
+    }
+
+    private fun evalPoly(coeffs: DoubleArray, x: Double): Double {
+        var res = 0.0
+        var xp = 1.0
+        for (c in coeffs) {
+            res += c * xp
+            xp *= x
+        }
+        return res
+    }
+
+    /**
+     * 标准 A4 成品画布自动排版：
+     * - 当选择 A4_AUTO / A4_PORTRAIT / A4_LANDSCAPE 时，将净化后的超清文档等比居中排入
+     *   标准 210:297（或 297:210 横版）纯白 A4 画布，四周留出统一优雅的 ~2.6% 呼吸边距；
+     * - 其他比例模式仅加极窄 1.4% 洁净呼吸白边。
+     */
+    private fun frameDocumentOutput(bgr: Mat, aspectMode: AspectMode): Mat {
+        val w = bgr.cols()
+        val h = bgr.rows()
+        if (aspectMode == AspectMode.AUTO || aspectMode == AspectMode.FREE) {
+            val pad = max(14, (min(w, h) * 0.014).roundToInt())
+            val out = Mat()
+            Core.copyMakeBorder(bgr, out, pad, pad, pad, pad, Core.BORDER_CONSTANT, Scalar(255.0, 255.0, 255.0))
+            return out
+        }
+
+        val isLandscape = when (aspectMode) {
+            AspectMode.A4_LANDSCAPE -> true
+            AspectMode.A4_PORTRAIT -> false
+            else -> w > h * 1.08
+        }
+        // 输出对标 210x297mm 约 210~250 DPI 高清打印级画布
+        val canvasW = if (isLandscape) 2480 else 1754
+        val canvasH = if (isLandscape) 1754 else 2480
+        val margin = (min(canvasW, canvasH) * 0.026).roundToInt()
+        val availW = canvasW - margin * 2
+        val availH = canvasH - margin * 2
+
+        val fitScale = min(availW.toDouble() / w.toDouble(), availH.toDouble() / h.toDouble())
+        val drawW = max(1, (w * fitScale).roundToInt())
+        val drawH = max(1, (h * fitScale).roundToInt())
+
+        val resized = Mat()
+        val canvas = Mat(canvasH, canvasW, CvType.CV_8UC3, Scalar(255.0, 255.0, 255.0))
+        try {
+            val interp = if (fitScale < 1.0) Imgproc.INTER_AREA else Imgproc.INTER_CUBIC
+            Imgproc.resize(bgr, resized, Size(drawW.toDouble(), drawH.toDouble()), 0.0, 0.0, interp)
+            val x0 = (canvasW - drawW) / 2
+            val y0 = (canvasH - drawH) / 2
+            val roi = canvas.submat(y0, y0 + drawH, x0, x0 + drawW)
+            resized.copyTo(roi)
+            roi.release()
+            return canvas
+        } catch (e: Exception) {
+            canvas.release()
+            throw e
+        } finally {
+            resized.release()
+        }
     }
 
     /**
@@ -1097,9 +1422,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
 
-            // 2. 自动净化四边黑角/黑斑并加极窄纯净呼吸白边
+            // 2. 自动净化四边黑角/黑斑（骑缝章 100% 豁免保护），再按标准 A4 / 所选比例排版出成品
             cleanBorderArtifacts(coreOut)
-            val finalFramed = addSubtleWhiteMargin(coreOut)
+            val finalFramed = frameDocumentOutput(coreOut, opts.aspectMode)
             coreOut.release()
             return finalFramed
         } finally {

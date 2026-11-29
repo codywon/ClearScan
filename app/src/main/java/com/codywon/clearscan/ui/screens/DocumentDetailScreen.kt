@@ -237,8 +237,10 @@ fun DocumentDetailScreen(
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
                         ) {
                             val badgeText = when (currentPage.dewarpEngine) {
+                                "uvdoc+textline" -> "AI 曲面 + 行基线精展平"
+                                "textline_2d" -> "已自动拉平弯曲文字行"
                                 "uvdoc_onnx" -> "已开启 AI 曲面展平"
-                                "flat_auto" -> "已识别为平纸 · 自动精纠偏"
+                                "flat_auto" -> "已自动纠偏 · 工整成品"
                                 else -> "已开启智能展平"
                             }
                             Text(
@@ -688,8 +690,9 @@ private fun FineTuneSheet(
                     stampBoost = 1.0f
                     contrast = 1.0f
                     brightness = 0f
-                    aspect = AspectMode.AUTO
-                }) { Text("恢复默认") }
+                    dewarp = true
+                    aspect = AspectMode.A4_AUTO
+                }) { Text("恢复全自动") }
             }
 
             Row(
