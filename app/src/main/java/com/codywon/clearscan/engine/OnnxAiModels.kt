@@ -31,7 +31,8 @@ import kotlin.math.min
 data class UvDocAnalysisResult(
     val dewarpedBgr: Mat?,
     val fittedQuadNorm: List<QuadPoint>?,
-    val curvature3D: Float
+    val curvature3D: Float,
+    val outOfFrameMask: Mat? = null
 )
 
 /**
@@ -291,7 +292,11 @@ class OnnxAiModels(private val context: Context) {
         bgrMat: Mat,
         hasBackground: Boolean = true,
         skipIfFlat: Boolean = true
-    ): Mat? = analyzeAndDewarpBgr(bgrMat, hasBackground, skipIfFlat)?.dewarpedBgr
+    ): Mat? {
+        val res = analyzeAndDewarpBgr(bgrMat, hasBackground, skipIfFlat) ?: return null
+        res.outOfFrameMask?.release()
+        return res.dewarpedBgr
+    }
 
     /**
      * UVDoc 全纸网格分析与条件展平（v1.9.1 核心升级）：
@@ -471,23 +476,74 @@ class OnnxAiModels(private val context: Context) {
                         )
                     }
 
-                    // 3. 精确 align_corners 双线性插值构造输出尺寸 mapX / mapY
+                    // 3. 稳定内区步长底边外推 + 上限 2800px 的精确 align_corners 双线性插值（防底边页脚裁切与竖条纹）
+                    val startR = min(34, max(0, gridH - 3))
+                    val endR = min(gridH - 2, max(startR, 39))
+                    val sampleRows = endR - startR + 1
+                    val stepX = FloatArray(gridW)
+                    val stepY = FloatArray(gridW)
+                    val tmpDx = FloatArray(sampleRows)
+                    val tmpDy = FloatArray(sampleRows)
+                    for (c in 0 until gridW) {
+                        var k = 0
+                        for (r in startR..endR) {
+                            val idx0 = r * gridW + c
+                            val idx1 = (r + 1) * gridW + c
+                            tmpDx[k] = normX[idx1] - normX[idx0]
+                            tmpDy[k] = normY[idx1] - normY[idx0]
+                            k++
+                        }
+                        tmpDx.sort()
+                        tmpDy.sort()
+                        stepX[c] = tmpDx[sampleRows / 2]
+                        stepY[c] = tmpDy[sampleRows / 2]
+                    }
+
+                    var maxBotY = -1f
+                    val botOff = (gridH - 1) * gridW
+                    for (c in 0 until gridW) {
+                        maxBotY = max(maxBotY, normY[botOff + c])
+                    }
+                    val extraRows = if (maxBotY >= 0.88f) 2 else 1
+                    val extGridH = gridH + extraRows
+                    val extX = FloatArray(extGridH * gridW)
+                    val extY = FloatArray(extGridH * gridW)
+                    System.arraycopy(normX, 0, extX, 0, gridCount)
+                    System.arraycopy(normY, 0, extY, 0, gridCount)
+                    val firstStepScale = if (extraRows == 2) 1.0f else 0.32f
+                    for (c in 0 until gridW) {
+                        val lastIdx = (gridH - 1) * gridW + c
+                        val r1Idx = gridH * gridW + c
+                        extX[r1Idx] = extX[lastIdx] + stepX[c] * firstStepScale
+                        extY[r1Idx] = extY[lastIdx] + stepY[c] * firstStepScale
+                        if (extraRows == 2) {
+                            val r2Idx = (gridH + 1) * gridW + c
+                            extX[r2Idx] = extX[r1Idx] + stepX[c]
+                            extY[r2Idx] = extY[r1Idx] + stepY[c]
+                        }
+                    }
+
                     val srcW = paddedInput.cols().toFloat()
                     val srcH = paddedInput.rows().toFloat()
-                    val outW = bgrMat.cols()
-                    val outH = bgrMat.rows()
+                    val rawOutW = bgrMat.cols().toDouble()
+                    val rawOutH = bgrMat.rows().toDouble() * (extGridH.toDouble() / gridH.toDouble())
+                    val outScale = min(1.0, 2800.0 / max(rawOutW, rawOutH))
+                    val outW = max(64, (rawOutW * outScale).toInt())
+                    val outH = max(64, (rawOutH * outScale).toInt())
 
                     val mapX = Mat(outH, outW, CvType.CV_32FC1)
                     val mapY = Mat(outH, outW, CvType.CV_32FC1)
                     val mxArr = FloatArray(outW * outH)
                     val myArr = FloatArray(outW * outH)
+                    val oofBytes = ByteArray(outW * outH)
+                    var anyOof = false
 
-                    val scaleRow = (gridH - 1).toFloat() / max(1, outH - 1).toFloat()
+                    val scaleRow = (extGridH - 1).toFloat() / max(1, outH - 1).toFloat()
                     val scaleCol = (gridW - 1).toFloat() / max(1, outW - 1).toFloat()
 
                     for (y in 0 until outH) {
                         val fy = y * scaleRow
-                        val y0 = fy.toInt().coerceIn(0, gridH - 2)
+                        val y0 = fy.toInt().coerceIn(0, extGridH - 2)
                         val y1 = y0 + 1
                         val wy = fy - y0
                         val row0 = y0 * gridW
@@ -505,28 +561,37 @@ class OnnxAiModels(private val context: Context) {
                             val w01 = (1f - wx) * wy
                             val w11 = wx * wy
 
-                            val ux = normX[row0 + x0] * w00 + normX[row0 + x1] * w10 +
-                                normX[row1 + x0] * w01 + normX[row1 + x1] * w11
-                            val uy = normY[row0 + x0] * w00 + normY[row0 + x1] * w10 +
-                                normY[row1 + x0] * w01 + normY[row1 + x1] * w11
+                            val ux = extX[row0 + x0] * w00 + extX[row0 + x1] * w10 +
+                                extX[row1 + x0] * w01 + extX[row1 + x1] * w11
+                            val uy = extY[row0 + x0] * w00 + extY[row0 + x1] * w10 +
+                                extY[row1 + x0] * w01 + extY[row1 + x1] * w11
 
-                            mxArr[outRow + x] = ((ux + 1.0f) * 0.5f * (srcW - 1.0f)).coerceIn(0f, srcW - 1f)
-                            myArr[outRow + x] = ((uy + 1.0f) * 0.5f * (srcH - 1.0f)).coerceIn(0f, srcH - 1f)
+                            val rawMx = (ux + 1.0f) * 0.5f * (srcW - 1.0f)
+                            val rawMy = (uy + 1.0f) * 0.5f * (srcH - 1.0f)
+                            if (rawMx < 1.0f || rawMx > srcW - 2.0f || rawMy < 1.0f || rawMy > srcH - 1.5f) {
+                                oofBytes[outRow + x] = 255.toByte()
+                                anyOof = true
+                            }
+                            mxArr[outRow + x] = rawMx.coerceIn(0f, srcW - 1f)
+                            myArr[outRow + x] = rawMy.coerceIn(0f, srcH - 1f)
                         }
                     }
 
                     mapX.put(0, 0, mxArr)
                     mapY.put(0, 0, myArr)
                     val unwarped = Mat()
+                    val oofMask = if (anyOof) Mat(outH, outW, CvType.CV_8UC1).apply { put(0, 0, oofBytes) } else null
                     try {
                         Imgproc.remap(paddedInput, unwarped, mapX, mapY, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
                         return UvDocAnalysisResult(
                             dewarpedBgr = unwarped,
                             fittedQuadNorm = fittedQuad,
-                            curvature3D = curvature
+                            curvature3D = curvature,
+                            outOfFrameMask = oofMask
                         )
                     } catch (e: Exception) {
                         unwarped.release()
+                        oofMask?.release()
                         throw e
                     } finally {
                         mapX.release()
@@ -764,8 +829,8 @@ class OnnxAiModels(private val context: Context) {
      */
     fun enhanceTextSuperRes2x(
         bgrMat: Mat,
-        targetWorkLong: Int = 1760,
-        targetOutLong: Int = 2600,
+        targetWorkLong: Int = 2240,
+        targetOutLong: Int = 2800,
         tileSize: Int = 320,
         pad: Int = 16
     ): Mat? {
@@ -910,10 +975,14 @@ class OnnxAiModels(private val context: Context) {
         if (n <= 0) return true
         val bytes = ByteArray(n)
         bgrTile.get(0, 0, bytes)
-        // 抽样步长 3 字节扫描（每个像素检查全部 3 通道，防止漏掉 1px 细黑线或小点）
+        var minV = 255
+        var maxV = 0
         for (i in 0 until n) {
-            if ((bytes[i].toInt() and 0xFF) < 246) return false
+            val v = bytes[i].toInt() and 0xFF
+            if (v < 232) return false
+            if (v < minV) minV = v
+            if (v > maxV) maxV = v
         }
-        return true
+        return (maxV - minV) <= 16
     }
 }

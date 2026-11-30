@@ -212,10 +212,20 @@ fun CameraScreen(
                         viewW = pv.width.toFloat(),
                         viewH = pv.height.toFloat()
                     )
-                    val cx = mapped.map { it.x }.average().toFloat().coerceIn(0f, pv.width.toFloat())
-                    val cy = mapped.map { it.y }.average().toFloat().coerceIn(0f, pv.height.toFloat())
-                    val pt = pv.meteringPointFactory.createPoint(cx, cy)
-                    val action = FocusMeteringAction.Builder(pt)
+                    val byY = mapped.sortedBy { it.y }
+                    val topX = (byY[0].x + byY[1].x) * 0.5f
+                    val topY = (byY[0].y + byY[1].y) * 0.5f
+                    val botX = (byY[2].x + byY[3].x) * 0.5f
+                    val botY = (byY[2].y + byY[3].y) * 0.5f
+                    // 偏上 35% 主对焦点（锁死顶部 6pt 小字表头景深）+ 52% 中心辅对焦点（兼顾三折页全局）
+                    val upperX = (topX * 0.65f + botX * 0.35f).coerceIn(0f, pv.width.toFloat())
+                    val upperY = (topY * 0.65f + botY * 0.35f).coerceIn(0f, pv.height.toFloat())
+                    val midX = (topX * 0.48f + botX * 0.52f).coerceIn(0f, pv.width.toFloat())
+                    val midY = (topY * 0.48f + botY * 0.52f).coerceIn(0f, pv.height.toFloat())
+                    val ptUpper = pv.meteringPointFactory.createPoint(upperX, upperY)
+                    val ptMid = pv.meteringPointFactory.createPoint(midX, midY)
+                    val action = FocusMeteringAction.Builder(ptUpper, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                        .addPoint(ptMid, FocusMeteringAction.FLAG_AF)
                         .setAutoCancelDuration(3, TimeUnit.SECONDS)
                         .build()
                     cam.cameraControl.startFocusAndMetering(action)

@@ -305,6 +305,44 @@ class RealtimeQuadAnalyzer(
         val std = MatOfDouble()
         return try {
             Imgproc.cvtColor(roi, gray, Imgproc.COLOR_BGR2GRAY)
+            fun regionLapVar(subGray: Mat): Double {
+                val lapSub = Mat()
+                val mSub = MatOfDouble()
+                val sSub = MatOfDouble()
+                return try {
+                    Imgproc.Laplacian(subGray, lapSub, CvType.CV_64F)
+                    Core.meanStdDev(lapSub, mSub, sSub)
+                    val sd = sSub.toArray().firstOrNull() ?: 10.0
+                    sd * sd
+                } finally {
+                    lapSub.release()
+                    mSub.release()
+                    sSub.release()
+                }
+            }
+            if (gray.rows() >= 32) {
+                val gh = gray.rows()
+                val gw = gray.cols()
+                val topEnd = max(16, (gh * 0.45).toInt()).coerceAtMost(gh)
+                val midStart = (gh * 0.25).toInt().coerceIn(0, max(0, gh - 16))
+                val midEnd = max(midStart + 16, (gh * 0.75).toInt()).coerceAtMost(gh)
+                val topSub = gray.submat(0, topEnd, 0, gw)
+                val midSub = gray.submat(midStart, midEnd, 0, gw)
+                val varTop: Double
+                val varMid: Double
+                try {
+                    varTop = regionLapVar(topSub)
+                    varMid = regionLapVar(midSub)
+                } finally {
+                    topSub.release()
+                    midSub.release()
+                }
+                val minVar = min(varTop, varMid)
+                val maxVar = max(varTop, varMid)
+                if (varTop > 4.5 && varMid > 4.5 && minVar < 18.0 && maxVar > minVar * 3.8) {
+                    return minVar * 0.7
+                }
+            }
             Imgproc.Laplacian(gray, lap, CvType.CV_64F)
             Core.meanStdDev(lap, mean, std)
             val s = std.toArray().firstOrNull() ?: 10.0

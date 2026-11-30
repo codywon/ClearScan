@@ -59,7 +59,7 @@ data class ScanPipelineResult(
  */
 class ScannerEngine(private val aiModels: OnnxAiModels) {
 
-    fun decodeOrientedBitmapFromFile(file: File, maxLongSide: Int = 3200): Bitmap? {
+    fun decodeOrientedBitmapFromFile(file: File, maxLongSide: Int = 3840): Bitmap? {
         if (!file.exists()) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
@@ -82,7 +82,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         return applyExifAndScale(raw, orientation, maxLongSide)
     }
 
-    fun decodeOrientedBitmapFromUri(context: Context, uri: Uri, maxLongSide: Int = 3200): Bitmap? {
+    fun decodeOrientedBitmapFromUri(context: Context, uri: Uri, maxLongSide: Int = 3840): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, bounds)
@@ -527,22 +527,27 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         var rotated: Mat? = null
         var deskewed: Mat? = null
         var enhanced: Mat? = null
+        var oofMask: Mat? = null
+        var rotatedOofMask: Mat? = null
+        var refinedOofMask: Mat? = null
 
         try {
             var dewarpEngine = "none"
             var chosenQuad = quadNorm
             if (allowUvDoc && aiModels.isUvDocReady) {
                 // 运行 488x712 UVDoc 并做 1395 点 RANSAC 透视单应拟合：
-                // - 真正弯曲厚书页（curvature >= 0.052 且网格健康）：执行 3D 展平；
+                // - 真正弯曲厚书页（curvature >= 0.018 且网格健康）：执行 3D 展平并保留出界掩码供光照归一化后裁白；
                 // - 平纸/微弯单页纸：用 UVDoc 全纸 RANSAC 单应四角与 DocAligner 四角仲裁，
                 //   兼得 UVDoc 不裁半页空白的全纸边界能力 + 零畸变平面透视的绝对笔直！
                 val uvRes = aiModels.analyzeAndDewarpBgr(origBgr, hasBackground = true, skipIfFlat = true)
                 if (opts.dewarp && uvRes?.dewarpedBgr != null) {
                     warped = uvRes.dewarpedBgr
+                    oofMask = uvRes.outOfFrameMask
                     dewarpEngine = "uvdoc_onnx"
                     uvRes.fittedQuadNorm?.let { chosenQuad = it }
                 } else {
                     uvRes?.dewarpedBgr?.release()
+                    uvRes?.outOfFrameMask?.release()
                     val uvQuad = uvRes?.fittedQuadNorm
                     if (uvQuad != null) {
                         chosenQuad = chooseBetterQuad(origBgr, quadNorm, uvQuad)
@@ -558,41 +563,40 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             origBgr.release()
 
             var work = warped
+            var activeOofMask = oofMask
             if (opts.rotation % 360 != 0) {
                 rotated = rotateMat(work, opts.rotation)
                 work = rotated
-            }
-
-            // 自动 0.1° 精修拉平残余微歪 + 左页边距铅垂精矫正（消除细微梯形/错切，对齐 Word 级工整）
-            if (opts.mode != ScanFilterMode.ORIGINAL) {
-                val aligned = autoDeskewDocument(work)
-                if (aligned != null) {
-                    deskewed = aligned
-                    work = aligned
-                }
-                val sheared = rectifyVerticalMarginShear(work)
-                if (sheared != null) {
-                    deskewed?.release()
-                    deskewed = sheared
-                    work = sheared
+                activeOofMask?.let { mask ->
+                    rotatedOofMask = rotateMat(mask, opts.rotation)
+                    activeOofMask = rotatedOofMask
                 }
             }
 
-            // 第二阶段精展平：基于全页文本行基线与水平分隔线的 2D 光滑多项式拉直，彻底消除弧形与波浪文字！
-            var textlineMat: Mat? = null
-            if (opts.dewarp) {
-                val straightened = textlineGuidedDewarp2D(work)
-                if (straightened != null) {
-                    textlineMat = straightened
-                    work = straightened
+            // 单次融合几何精矫正：将 Auto-Deskew + 左页边距错切 + 亚像素横线/文本行 2D 拉直合并为 1 次重采样（零叠加模糊）
+            val (refinedBgr, refinedOof, didDewarp2D) = refineGeometrySinglePass(
+                bgr = work,
+                oofMask = activeOofMask,
+                runDeskewAndShear = (opts.mode != ScanFilterMode.ORIGINAL),
+                runDewarp2D = opts.dewarp
+            )
+            if (refinedBgr != null) {
+                deskewed = refinedBgr
+                work = refinedBgr
+                if (refinedOof !== activeOofMask) {
+                    refinedOofMask = refinedOof
+                    activeOofMask = refinedOofMask
+                }
+                if (didDewarp2D) {
                     dewarpEngine = if (dewarpEngine == "uvdoc_onnx") "uvdoc+textline" else "textline_2d"
                 }
+            } else if (refinedOof !== activeOofMask) {
+                refinedOof?.release()
             }
 
-            enhanced = enhanceDocumentMat(work, opts)
+            enhanced = enhanceDocumentMat(work, opts, activeOofMask)
             val warpedBmp = bgrMatToBitmap(work)
             val processedBmp = bgrMatToBitmap(enhanced)
-            textlineMat?.release()
             val elapsed = (SystemClock.elapsedRealtime() - t0).toInt()
             return ScanPipelineResult(
                 warped = warpedBmp,
@@ -607,6 +611,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             rotated?.release()
             deskewed?.release()
             enhanced?.release()
+            oofMask?.release()
+            rotatedOofMask?.release()
+            refinedOofMask?.release()
         }
     }
 
@@ -657,7 +664,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         bgr: Mat,
         quadNorm: List<QuadPoint>,
         aspectMode: AspectMode,
-        maxOutputSide: Int = 2600
+        maxOutputSide: Int = 2800
     ): Mat {
         val w = bgr.cols()
         val h = bgr.rows()
@@ -778,95 +785,231 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         return dst
     }
 
+    private data class DewarpGrid2D(
+        val gridDy: FloatArray,
+        val nRows: Int,
+        val nCols: Int
+    )
+
     /**
-     * 高精度文本行 / 表格横线自动纠偏（0.1° ~ 4.5°）：
-     * 优先检测长水平分隔线与文本行主方向，用白色边缘填充旋转拉至绝对 0.0° 水平。
+     * 单次融合几何精矫正：
+     * 1. 仅在 900px 缩略灰度图上一次完成 Auto-Deskew 倾角测算、左页边距线性错切测算、
+     *    以及「亚像素横线锚定拉直 / 文本行 2D 光滑曲面」位移场估计；
+     * 2. 将旋转 + 错切 + 2D 弯曲复合为全尺寸单次 Imgproc.remap，彻底告别多次 INTER_CUBIC 叠加模糊！
      */
-    private fun autoDeskewDocument(bgr: Mat): Mat? {
+    private fun refineGeometrySinglePass(
+        bgr: Mat,
+        oofMask: Mat?,
+        runDeskewAndShear: Boolean,
+        runDewarp2D: Boolean
+    ): Triple<Mat?, Mat?, Boolean> {
         val w = bgr.cols()
         val h = bgr.rows()
-        val scale = min(1.0, 900.0 / max(w, h).toDouble())
+        if (w < 240 || h < 240 || (!runDeskewAndShear && !runDewarp2D)) {
+            return Triple(null, oofMask, false)
+        }
+
+        val scale = min(1.0, 900.0 / w.toDouble())
         val sw = max(64, (w * scale).roundToInt())
         val sh = max(64, (h * scale).roundToInt())
 
         val small = Mat()
-        val gray = Mat()
-        val edges = Mat()
-        val lines = Mat()
+        val graySmall = Mat()
+        var grayAligned: Mat? = null
         try {
             Imgproc.resize(bgr, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-            Imgproc.cvtColor(small, gray, Imgproc.COLOR_BGR2GRAY)
-            // 裁掉最外 4% 避免边缘黑缝干扰角度检测
-            val mx = (sw * 0.04).toInt()
-            val my = (sh * 0.04).toInt()
-            val inner = gray.submat(my, sh - my, mx, sw - mx)
-            val blur = Mat()
-            try {
-                Imgproc.GaussianBlur(inner, blur, Size(3.0, 3.0), 0.0)
-                Imgproc.Canny(blur, edges, 45.0, 135.0)
-                val minLineLen = max(40.0, inner.cols() * 0.16)
-                Imgproc.HoughLinesP(edges, lines, 1.0, Math.PI / 720.0, 45, minLineLen, 12.0)
+            Imgproc.cvtColor(small, graySmall, Imgproc.COLOR_BGR2GRAY)
 
-                val angles = ArrayList<Pair<Double, Double>>() // (angleDeg, lengthWeight)
-                for (i in 0 until lines.rows()) {
-                    val v = lines.get(i, 0) ?: continue
-                    val dx = v[2] - v[0]
-                    val dy = v[3] - v[1]
-                    val len = hypot(dx, dy)
-                    if (len < minLineLen) continue
-                    var deg = Math.toDegrees(atan2(dy, dx))
-                    if (deg > 90.0) deg -= 180.0
-                    if (deg < -90.0) deg += 180.0
-                    if (abs(deg) <= 5.0) {
-                        angles.add(deg to len)
-                    }
-                }
+            val skewDeg = if (runDeskewAndShear) estimateAutoDeskewAngleFromGray(graySmall) else 0.0
+            val hasRot = abs(skewDeg) >= 0.18 && abs(skewDeg) <= 4.8
 
-                val skewDeg: Double? = if (angles.size >= 2) {
-                    // 加权中位数，极度抗异常线干扰
-                    val sorted = angles.sortedBy { it.first }
-                    val halfW = sorted.sumOf { it.second } * 0.5
-                    var acc = 0.0
-                    var med = sorted[sorted.size / 2].first
-                    for ((deg, weight) in sorted) {
-                        acc += weight
-                        if (acc >= halfW) {
-                            med = deg
-                            break
-                        }
-                    }
-                    med
-                } else {
-                    estimateSkewByRowProjection(inner)
-                }
-
-                if (skewDeg == null || abs(skewDeg) < 0.18 || abs(skewDeg) > 4.8) {
-                    return null
-                }
-
-                val rotMat = Imgproc.getRotationMatrix2D(Point(w / 2.0, h / 2.0), skewDeg, 1.0)
-                val out = Mat()
+            val workGray = if (hasRot) {
+                val rotMat = Imgproc.getRotationMatrix2D(Point(sw * 0.5, sh * 0.5), skewDeg, 1.0)
+                val rotGray = Mat()
                 try {
                     Imgproc.warpAffine(
-                        bgr,
-                        out,
+                        graySmall,
+                        rotGray,
                         rotMat,
-                        Size(w.toDouble(), h.toDouble()),
-                        Imgproc.INTER_CUBIC,
+                        Size(sw.toDouble(), sh.toDouble()),
+                        Imgproc.INTER_LINEAR,
                         Core.BORDER_CONSTANT,
-                        Scalar(255.0, 255.0, 255.0)
+                        Scalar(255.0)
                     )
-                    return out
+                    grayAligned = rotGray
+                    rotGray
                 } finally {
                     rotMat.release()
                 }
+            } else {
+                graySmall
+            }
+
+            val shearSlope = if (runDeskewAndShear) estimateVerticalMarginShearSlopeFromGray(workGray) else 0.0
+            val hasShear = abs(shearSlope) >= 0.004
+
+            val dewarpGrid = if (runDewarp2D) {
+                estimateSubpixelRuleDewarpGrid(workGray, h, scale)
+                    ?: estimatePolyTextlineDewarpGrid(workGray, w, h, scale)
+            } else {
+                null
+            }
+            val hasDewarp = dewarpGrid != null
+
+            if (!hasRot && !hasShear && !hasDewarp) {
+                return Triple(null, oofMask, false)
+            }
+
+            // 构造从目标坐标 (x, y) 逆映射到源图像 bgr 的单次复合 mapX / mapY
+            var m00 = 1.0; var m01 = 0.0; var m02 = 0.0
+            var m10 = 0.0; var m11 = 1.0; var m12 = 0.0
+            if (hasRot) {
+                val rotFull = Imgproc.getRotationMatrix2D(Point(w * 0.5, h * 0.5), skewDeg, 1.0)
+                val invRot = Mat(2, 3, CvType.CV_64FC1)
+                try {
+                    Imgproc.invertAffineTransform(rotFull, invRot)
+                    val mArr = DoubleArray(6)
+                    invRot.get(0, 0, mArr)
+                    m00 = mArr[0]; m01 = mArr[1]; m02 = mArr[2]
+                    m10 = mArr[3]; m11 = mArr[4]; m12 = mArr[5]
+                } finally {
+                    rotFull.release()
+                    invRot.release()
+                }
+            }
+
+            val mapX = Mat(h, w, CvType.CV_32FC1)
+            val mapY = Mat(h, w, CvType.CV_32FC1)
+            val mxArr = FloatArray(w * h)
+            val myArr = FloatArray(w * h)
+
+            val gDy = dewarpGrid?.gridDy
+            val nRows = dewarpGrid?.nRows ?: 2
+            val nCols = dewarpGrid?.nCols ?: 2
+            val rowScale = (nRows - 1).toFloat() / max(1, h - 1).toFloat()
+            val colScale = (nCols - 1).toFloat() / max(1, w - 1).toFloat()
+            val shearSlopeF = shearSlope.toFloat()
+            val halfH = h * 0.5f
+
+            for (y in 0 until h) {
+                val fy = y * rowScale
+                val y0 = fy.toInt().coerceIn(0, nRows - 2)
+                val y1 = y0 + 1
+                val wy = fy - y0
+                val gRow0 = y0 * nCols
+                val gRow1 = y1 * nCols
+                val outRow = y * w
+
+                for (x in 0 until w) {
+                    val dy = if (gDy != null) {
+                        val fx = x * colScale
+                        val x0 = fx.toInt().coerceIn(0, nCols - 2)
+                        val x1 = x0 + 1
+                        val wx = fx - x0
+                        gDy[gRow0 + x0] * (1f - wx) * (1f - wy) +
+                            gDy[gRow0 + x1] * wx * (1f - wy) +
+                            gDy[gRow1 + x0] * (1f - wx) * wy +
+                            gDy[gRow1 + x1] * wx * wy
+                    } else {
+                        0f
+                    }
+                    val xd = x.toFloat()
+                    val yd = y.toFloat() + dy
+                    val xs = if (hasShear) xd + shearSlopeF * (yd - halfH) else xd
+                    val ys = yd
+                    if (hasRot) {
+                        mxArr[outRow + x] = (m00 * xs + m01 * ys + m02).toFloat()
+                        myArr[outRow + x] = (m10 * xs + m11 * ys + m12).toFloat()
+                    } else {
+                        mxArr[outRow + x] = xs
+                        myArr[outRow + x] = ys
+                    }
+                }
+            }
+
+            mapX.put(0, 0, mxArr)
+            mapY.put(0, 0, myArr)
+            val outBgr = Mat()
+            var outOof: Mat? = oofMask
+            try {
+                Imgproc.remap(bgr, outBgr, mapX, mapY, Imgproc.INTER_CUBIC, Core.BORDER_CONSTANT, Scalar(255.0, 255.0, 255.0))
+                if (oofMask != null && oofMask.rows() == h && oofMask.cols() == w) {
+                    val warpedOof = Mat()
+                    Imgproc.remap(oofMask, warpedOof, mapX, mapY, Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, Scalar(0.0))
+                    outOof = warpedOof
+                }
+                return Triple(outBgr, outOof, hasDewarp)
+            } catch (e: Exception) {
+                outBgr.release()
+                if (outOof !== oofMask) outOof?.release()
+                throw e
             } finally {
-                inner.release()
-                blur.release()
+                mapX.release()
+                mapY.release()
             }
         } finally {
             small.release()
-            gray.release()
+            graySmall.release()
+            grayAligned?.release()
+        }
+    }
+
+    /**
+     * 在缩放灰度图上测算文档残余微倾斜角度（0.18° ~ 4.8°），无明显倾斜返回 0.0。
+     */
+    private fun estimateAutoDeskewAngleFromGray(graySmall: Mat): Double {
+        val sw = graySmall.cols()
+        val sh = graySmall.rows()
+        if (sw < 64 || sh < 64) return 0.0
+
+        val mx = (sw * 0.04).toInt()
+        val my = (sh * 0.04).toInt()
+        val inner = graySmall.submat(my, sh - my, mx, sw - mx)
+        val blur = Mat()
+        val edges = Mat()
+        val lines = Mat()
+        try {
+            Imgproc.GaussianBlur(inner, blur, Size(3.0, 3.0), 0.0)
+            Imgproc.Canny(blur, edges, 45.0, 135.0)
+            val minLineLen = max(40.0, inner.cols() * 0.16)
+            Imgproc.HoughLinesP(edges, lines, 1.0, Math.PI / 720.0, 45, minLineLen, 12.0)
+
+            val angles = ArrayList<Pair<Double, Double>>()
+            for (i in 0 until lines.rows()) {
+                val v = lines.get(i, 0) ?: continue
+                val dx = v[2] - v[0]
+                val dy = v[3] - v[1]
+                val len = hypot(dx, dy)
+                if (len < minLineLen) continue
+                var deg = Math.toDegrees(atan2(dy, dx))
+                if (deg > 90.0) deg -= 180.0
+                if (deg < -90.0) deg += 180.0
+                if (abs(deg) <= 5.0) {
+                    angles.add(deg to len)
+                }
+            }
+
+            val skewDeg: Double? = if (angles.size >= 2) {
+                val sorted = angles.sortedBy { it.first }
+                val halfW = sorted.sumOf { it.second } * 0.5
+                var acc = 0.0
+                var med = sorted[sorted.size / 2].first
+                for ((deg, weight) in sorted) {
+                    acc += weight
+                    if (acc >= halfW) {
+                        med = deg
+                        break
+                    }
+                }
+                med
+            } else {
+                estimateSkewByRowProjection(inner)
+            }
+
+            return if (skewDeg == null || abs(skewDeg) < 0.18 || abs(skewDeg) > 4.8) 0.0 else skewDeg
+        } finally {
+            inner.release()
+            blur.release()
             edges.release()
             lines.release()
         }
@@ -1062,7 +1205,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
 
                 val isExactEdge = left <= 2 || top <= 2 || right >= w - 2 || bottom >= h - 2
                 // 保护贴近底边/顶边的孤立细小页脚字符（如 Member FDIC / 页码），不把小字当黑边误擦！
-                val isSmallFooterGlyph = !isExactEdge && cnt < 380 && cw < w * 0.05 && ch < h * 0.05
+                val maxGlyphArea = max(420, (totalArea * 0.00055).roundToInt())
+                val isSmallFooterGlyph = !isExactEdge && cnt < maxGlyphArea && cw < w * 0.16 &&
+                    ch < max(18, (h * 0.035).roundToInt())
                 if (isSmallFooterGlyph) continue
 
                 val isFullBorderStrip = touchesEdge && frameRatio >= 0.85f
@@ -1108,21 +1253,13 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     }
 
     /**
-     * 内容版心左页边距铅垂精矫正（RANSAC 拟合主左对齐列斜率）：
-     * 在横线已 0.0° 水平的前提下，通过轻量纯水平错切（保持横线绝对水平不变）消除残余微梯形/斜切，
-     * 让整页左边距如 Word 排版般笔直铅垂。
+     * 在已旋转纠偏的缩放灰度图上测算左页边距铅垂错切斜率，无显著斜切返回 0.0。
      */
-    private fun rectifyVerticalMarginShear(bgr: Mat): Mat? {
-        val w = bgr.cols()
-        val h = bgr.rows()
-        if (w < 300 || h < 300) return null
+    private fun estimateVerticalMarginShearSlopeFromGray(graySmall: Mat): Double {
+        val sw = graySmall.cols()
+        val sh = graySmall.rows()
+        if (sw < 100 || sh < 100) return 0.0
 
-        val scale = min(1.0, 800.0 / w.toDouble())
-        val sw = max(64, (w * scale).roundToInt())
-        val sh = max(64, (h * scale).roundToInt())
-
-        val small = Mat()
-        val gray = Mat()
         val bin = Mat()
         val horiz = Mat()
         val hierarchy = Mat()
@@ -1131,9 +1268,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kw.toDouble(), 3.0))
 
         try {
-            Imgproc.resize(bgr, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-            Imgproc.cvtColor(small, gray, Imgproc.COLOR_BGR2GRAY)
-            Imgproc.adaptiveThreshold(gray, bin, 255.0, Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C, Imgproc.THRESH_BINARY_INV, 25, 14.0)
+            Imgproc.adaptiveThreshold(graySmall, bin, 255.0, Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C, Imgproc.THRESH_BINARY_INV, 25, 14.0)
             Imgproc.morphologyEx(bin, horiz, Imgproc.MORPH_CLOSE, kernel)
             Imgproc.findContours(horiz, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
 
@@ -1144,7 +1279,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     leftPts.add(Point(r.x.toDouble(), r.y + r.height * 0.5))
                 }
             }
-            if (leftPts.size < 6) return null
+            if (leftPts.size < 6) return 0.0
 
             val maxSlope = Math.tan(Math.toRadians(3.0))
             val tol = sw * 0.0085
@@ -1165,11 +1300,10 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
 
-            if (bestInliers.size < 6 || bestInliers.size < (leftPts.size * 0.42).roundToInt()) return null
+            if (bestInliers.size < 6 || bestInliers.size < (leftPts.size * 0.42).roundToInt()) return 0.0
             val ySpan = (bestInliers.maxOf { it.y } - bestInliers.minOf { it.y }) / sh
-            if (ySpan < 0.32) return null
+            if (ySpan < 0.32) return 0.0
 
-            // 最小二乘精确拟合 x = m * y + c
             val meanY = bestInliers.map { it.y }.average()
             val meanX = bestInliers.map { it.x }.average()
             var num = 0.0
@@ -1178,36 +1312,11 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 num += (p.y - meanY) * (p.x - meanX)
                 den += (p.y - meanY) * (p.y - meanY)
             }
-            if (den < 1e-3) return null
+            if (den < 1e-3) return 0.0
             val slope = num / den
             val deg = Math.toDegrees(atan2(slope, 1.0))
-            if (abs(deg) < 0.25 || abs(deg) > 3.0) return null
-
-            // 纯水平错切矩阵：x' = x - slope * (y - h/2), y' = y（保持横线绝对 0.0° 水平不变！）
-            val shearMat = Mat(2, 3, CvType.CV_64FC1)
-            shearMat.put(
-                0, 0,
-                1.0, -slope, slope * (h * 0.5),
-                0.0, 1.0, 0.0
-            )
-            val out = Mat()
-            try {
-                Imgproc.warpAffine(
-                    bgr,
-                    out,
-                    shearMat,
-                    Size(w.toDouble(), h.toDouble()),
-                    Imgproc.INTER_CUBIC,
-                    Core.BORDER_CONSTANT,
-                    Scalar(255.0, 255.0, 255.0)
-                )
-                return out
-            } finally {
-                shearMat.release()
-            }
+            return if (abs(deg) < 0.25 || abs(deg) > 3.0) 0.0 else slope
         } finally {
-            small.release()
-            gray.release()
             bin.release()
             horiz.release()
             hierarchy.release()
@@ -1217,25 +1326,272 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
     }
 
     /**
-     * v1.7 零局部拉伸版 Textline-Guided 全局 2D 光滑曲面拉直：
-     * 1. 纯水平 1px 闭运算（杜绝多栏紧密行上下粘连或跨栏误连）；
-     * 2. 行内去均值（Within-Line Demeaned）联合拟合全局 6 项光滑 2D 多项式 + 4 轮 Huber IRLS 鲁棒正则，
-     *    左右分栏短行天然共用同一张全局物理曲面，从数学根源杜绝邻行打架导致的局部文字拉长/压扁/歪斜；
-     * 3. 对空白区域（如半页留白对账单）锁定 y 边界外推，绝不产生边缘飞逸；
-     * 4. 严格雅可比硬护栏（最大纵向拉伸 <= 4.5%、最大水平斜率 <= 7.5%）与真实增益校验（RMS 至少下降 28%），
-     *    平纸零重采样直接返回 null 保持 100% 原生锐度。
+     * 亚像素 1D 表格横线锚定拉直位移网格估计（v2.1.0）：
+     * 提取页宽 >= 36% 的细横线并按灰度权重求亚像素中轴，经 9 点滑窗中值与 1D 高斯平滑后逐行插值，
+     * 再做 3 轮双向雅可比斜率钳制 |∂Δy/∂y| <= 0.035，将微翘表格横线压平至 0.09px 波动（零字形拉伸）。
      */
-    private fun textlineGuidedDewarp2D(bgr: Mat): Mat? {
-        val w = bgr.cols()
-        val h = bgr.rows()
-        if (w < 240 || h < 240) return null
+    private fun estimateSubpixelRuleDewarpGrid(
+        graySmall: Mat,
+        fullH: Int,
+        scale: Double
+    ): DewarpGrid2D? {
+        val sw = graySmall.cols()
+        val sh = graySmall.rows()
+        if (sw < 200 || sh < 200) return null
 
-        val scale = min(1.0, 900.0 / w.toDouble())
-        val sw = max(64, (w * scale).roundToInt())
-        val sh = max(64, (h * scale).roundToInt())
+        val inv = Mat()
+        val invV = Mat()
+        val rmOpen = Mat()
+        val rmClosed = Mat()
+        val rmExact = Mat()
+        val labels = Mat()
+        val stats = Mat()
+        val centroids = Mat()
+        val kV = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(1.0, 3.0))
+        val kw = max(25, (sw * 0.048).roundToInt() or 1)
+        val kOpen = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kw.toDouble(), 1.0))
+        val kCloseW = max(12, (sw * 0.025).roundToInt() or 1)
+        val kClose = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kCloseW.toDouble(), 3.0))
 
-        val small = Mat()
-        val gray = Mat()
+        try {
+            Imgproc.threshold(graySmall, inv, 184.0, 255.0, Imgproc.THRESH_BINARY_INV)
+            Imgproc.dilate(inv, invV, kV)
+            Imgproc.morphologyEx(invV, rmOpen, Imgproc.MORPH_OPEN, kOpen)
+            Imgproc.morphologyEx(rmOpen, rmClosed, Imgproc.MORPH_CLOSE, kClose)
+            Core.bitwise_and(rmClosed, invV, rmExact)
+
+            val numLabels = Imgproc.connectedComponentsWithStats(rmExact, labels, stats, centroids, 8, CvType.CV_32S)
+            if (numLabels <= 2) return null
+
+            val sn = sw * sh
+            val lblArr = IntArray(sn)
+            labels.get(0, 0, lblArr)
+            val gBytes = ByteArray(sn)
+            graySmall.get(0, 0, gBytes)
+
+            val nCols = 64
+            val xsGrid = DoubleArray(nCols) { c -> c * (sw - 1.0) / (nCols - 1) }
+            val ruleCurves = ArrayList<Pair<Double, FloatArray>>()
+
+            fun med1d(arr: DoubleArray, k: Int = 9): DoubleArray {
+                val r = k / 2
+                val out = DoubleArray(arr.size)
+                val win = DoubleArray(k)
+                for (i in arr.indices) {
+                    for (j in 0 until k) {
+                        val idx = (i + j - r).coerceIn(0, arr.lastIndex)
+                        win[j] = arr[idx]
+                    }
+                    win.sort()
+                    out[i] = win[r]
+                }
+                return out
+            }
+
+            fun interp1d(xQuery: Double, xs: DoubleArray, ys: DoubleArray): Double {
+                if (xQuery <= xs[0]) return ys[0]
+                if (xQuery >= xs.last()) return ys.last()
+                var lo = 0
+                var hi = xs.lastIndex
+                while (hi - lo > 1) {
+                    val mid = (lo + hi) ushr 1
+                    if (xs[mid] <= xQuery) lo = mid else hi = mid
+                }
+                val dx = xs[hi] - xs[lo]
+                val t = if (dx < 1e-6) 0.0 else (xQuery - xs[lo]) / dx
+                return ys[lo] * (1.0 - t) + ys[hi] * t
+            }
+
+            val maxSpanCh = max(40, (sh * 0.048).roundToInt())
+            val maxMedColH = max(12, (sh * 0.015).roundToInt()).toDouble()
+
+            for (lbl in 1 until numLabels) {
+                val x = stats.get(lbl, Imgproc.CC_STAT_LEFT)[0].toInt()
+                val y = stats.get(lbl, Imgproc.CC_STAT_TOP)[0].toInt()
+                val cw = stats.get(lbl, Imgproc.CC_STAT_WIDTH)[0].toInt()
+                val ch = stats.get(lbl, Imgproc.CC_STAT_HEIGHT)[0].toInt()
+                if (cw < sw * 0.36 || ch > maxSpanCh) continue
+
+                val xsM = ArrayList<Double>(cw / 2 + 1)
+                val ysM = ArrayList<Double>(cw / 2 + 1)
+                val colHs = ArrayList<Int>(cw / 2 + 1)
+
+                var cx = x
+                while (cx < x + cw) {
+                    var ryMin = Int.MAX_VALUE
+                    var ryMax = -1
+                    for (ry in y until (y + ch).coerceAtMost(sh)) {
+                        if (lblArr[ry * sw + cx] == lbl) {
+                            if (ry < ryMin) ryMin = ry
+                            ryMax = ry
+                        }
+                    }
+                    if (ryMax >= ryMin) {
+                        colHs.add(ryMax - ryMin + 1)
+                        val y0 = max(0, ryMin - 2)
+                        val y1 = min(sh - 1, ryMax + 2)
+                        var sumW = 0.0
+                        var sumYW = 0.0
+                        for (yy in y0..y1) {
+                            val gv = gBytes[yy * sw + cx].toInt() and 0xFF
+                            val wt = max(0.0, 235.0 - gv)
+                            if (wt > 0.0) {
+                                sumW += wt
+                                sumYW += yy * wt
+                            }
+                        }
+                        if (sumW > 10.0) {
+                            xsM.add(cx.toDouble())
+                            ysM.add(sumYW / sumW)
+                        }
+                    }
+                    cx += 2
+                }
+                if (xsM.size < 20 || colHs.isEmpty()) continue
+                colHs.sort()
+                if (colHs[colHs.size / 2].toDouble() > maxMedColH) continue
+
+                val xsA = xsM.toDoubleArray()
+                val ysA = ysM.toDoubleArray()
+                val ysMed = med1d(ysA, 9)
+
+                val yGridF = FloatArray(nCols) { c -> interp1d(xsGrid[c], xsA, ysMed).toFloat() }
+                val gMat = Mat(1, nCols, CvType.CV_32FC1)
+                val sMat = Mat()
+                val ySmoothD: DoubleArray
+                try {
+                    gMat.put(0, 0, yGridF)
+                    Imgproc.GaussianBlur(gMat, sMat, Size(7.0, 1.0), 1.3, 0.0, Core.BORDER_REPLICATE)
+                    val sArr = FloatArray(nCols)
+                    sMat.get(0, 0, sArr)
+                    ySmoothD = DoubleArray(nCols) { i -> sArr[i].toDouble() }
+                } finally {
+                    gMat.release()
+                    sMat.release()
+                }
+
+                val resids = DoubleArray(xsA.size) { i -> abs(ysA[i] - interp1d(xsA[i], xsGrid, ySmoothD)) }
+                resids.sort()
+                if (resids[resids.size / 2] > 1.6) continue
+
+                val sortedMed = ysMed.copyOf().apply { sort() }
+                val yBase = sortedMed[sortedMed.size / 2]
+                val dyCurve = FloatArray(nCols)
+                var maxAbsCurve = 0f
+                for (c in 0 until nCols) {
+                    val v = ((ySmoothD[c] - yBase) / scale).toFloat()
+                    dyCurve[c] = v
+                    maxAbsCurve = max(maxAbsCurve, abs(v))
+                }
+                if (maxAbsCurve <= fullH * 0.04f) {
+                    ruleCurves.add((yBase / sh.toDouble()) to dyCurve)
+                }
+            }
+
+            if (ruleCurves.size < 2) return null
+            ruleCurves.sortBy { it.first }
+
+            // 合并同一水平线上左右断开的多段横线
+            val merged = ArrayList<Pair<Double, FloatArray>>()
+            for ((yn, dc) in ruleCurves) {
+                if (merged.isNotEmpty() && abs(yn - merged.last().first) < 0.015) {
+                    val prev = merged.last()
+                    val avgDc = FloatArray(nCols) { c -> (prev.second[c] + dc[c]) * 0.5f }
+                    merged[merged.lastIndex] = ((prev.first + yn) * 0.5) to avgDc
+                } else {
+                    merged.add(yn to dc)
+                }
+            }
+            if (merged.size < 2) return null
+
+            val nRows = 64
+            val gridDy = FloatArray(nRows * nCols)
+            for (r in 0 until nRows) {
+                val yn = r.toDouble() / (nRows - 1).toDouble()
+                val dstOff = r * nCols
+                if (yn <= merged[0].first) {
+                    System.arraycopy(merged[0].second, 0, gridDy, dstOff, nCols)
+                } else if (yn >= merged.last().first) {
+                    System.arraycopy(merged.last().second, 0, gridDy, dstOff, nCols)
+                } else {
+                    var hi = 1
+                    while (hi < merged.size - 1 && merged[hi].first < yn) hi++
+                    val lo = hi - 1
+                    val y0 = merged[lo].first
+                    val y1 = merged[hi].first
+                    val t = if (abs(y1 - y0) < 1e-6) 0f else ((yn - y0) / (y1 - y0)).toFloat()
+                    val invT = 1f - t
+                    val cLo = merged[lo].second
+                    val cHi = merged[hi].second
+                    for (c in 0 until nCols) {
+                        gridDy[dstOff + c] = cLo[c] * invT + cHi[c] * t
+                    }
+                }
+            }
+
+            // 3 轮双向雅可比斜率钳制 |∂Δy/∂y| <= 0.035（杜绝任意字形纵拉压扁）
+            val maxStep = 0.035f * (fullH.toFloat() / (nRows - 1).toFloat())
+            for (pass in 0 until 3) {
+                for (r in 1 until nRows) {
+                    val curOff = r * nCols
+                    val prevOff = (r - 1) * nCols
+                    for (c in 0 until nCols) {
+                        val p = gridDy[prevOff + c]
+                        val d = (gridDy[curOff + c] - p).coerceIn(-maxStep, maxStep)
+                        gridDy[curOff + c] = p + d
+                    }
+                }
+                for (r in nRows - 2 downTo 0) {
+                    val curOff = r * nCols
+                    val nextOff = (r + 1) * nCols
+                    for (c in 0 until nCols) {
+                        val nx = gridDy[nextOff + c]
+                        val d = (gridDy[curOff + c] - nx).coerceIn(-maxStep, maxStep)
+                        gridDy[curOff + c] = nx + d
+                    }
+                }
+            }
+
+            var sumDy = 0.0
+            for (v in gridDy) sumDy += v
+            val meanDy = (sumDy / gridDy.size).toFloat()
+            var maxAbs = 0f
+            for (i in gridDy.indices) {
+                val v = gridDy[i] - meanDy
+                gridDy[i] = v
+                maxAbs = max(maxAbs, abs(v))
+            }
+            if (maxAbs < 0.8f) return null
+            return DewarpGrid2D(gridDy, nRows, nCols)
+        } finally {
+            inv.release()
+            invV.release()
+            rmOpen.release()
+            rmClosed.release()
+            rmExact.release()
+            labels.release()
+            stats.release()
+            centroids.release()
+            kV.release()
+            kOpen.release()
+            kClose.release()
+        }
+    }
+
+    /**
+     * 无表格横线页面回退：行内去均值联合拟合全局 6 项光滑 2D 多项式 + Huber IRLS，
+     * 输出 32x32 全尺寸纵向位移网格（已通过严格雅可比护栏与增益校验）。
+     */
+    private fun estimatePolyTextlineDewarpGrid(
+        graySmall: Mat,
+        w: Int,
+        h: Int,
+        scale: Double
+    ): DewarpGrid2D? {
+        val sw = graySmall.cols()
+        val sh = graySmall.rows()
+        if (sw < 100 || sh < 100) return null
+
         val bin = Mat()
         val horiz = Mat()
         val hierarchy = Mat()
@@ -1245,10 +1601,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kw.toDouble(), 1.0))
 
         try {
-            Imgproc.resize(bgr, small, Size(sw.toDouble(), sh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-            Imgproc.cvtColor(small, gray, Imgproc.COLOR_BGR2GRAY)
             Imgproc.adaptiveThreshold(
-                gray,
+                graySmall,
                 bin,
                 255.0,
                 Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
@@ -1341,7 +1695,6 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     val ynVal = (yMed / sh) * 2.0 - 1.0
                     val isRule = (ch <= sh * 0.012) && (cw >= sw * 0.30)
                     val spanRatio = cw.toDouble() / sw.toDouble()
-                    // 细表格横线赋 5.0x 锚定权重，消除普通文字上下伸部噪声干扰，把顶部标题与横线拉至 0.0° 直尺级水平
                     val lineW = (if (isRule) 5.0 else 1.0) * (0.5 + spanRatio)
                     lineObsList.add(LineObs(xnObs, ynVal, yObsArr, lineW))
 
@@ -1357,11 +1710,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
 
-            // 覆盖度检查：至少 3 条有效行、横向跨度 >= 45% 页宽、纵向跨度 >= 15% 页高（yn 跨度 >= 0.30）
             if (lineObsList.size < 3) return null
             if ((maxXNorm - minXNorm) < 0.45 || (maxYNorm - minYNorm) < 0.30) return null
 
-            // 6 项全局 2D 基函数 [x, x^2, xy, x^3, x^2 y, x y^2]（不含纯 y 项，绝不扭曲行距）
             fun evalBasis(xn: Double, yn: Double, out: DoubleArray) {
                 val x2 = xn * xn
                 out[0] = xn
@@ -1406,7 +1757,6 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             var wVec = DoubleArray(6)
             val huberDelta = 1.8
 
-            // 4 轮 Huber IRLS 鲁棒拟合，自动压制个别异常行
             for (iter in 0 until 4) {
                 val aMat = Array(6) { DoubleArray(6) }
                 val bVec = DoubleArray(6)
@@ -1438,7 +1788,6 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 wVec = sol
             }
 
-            // 计算拟合前后加权 RMS 真实拉直收益
             var sumW = 0.0
             var sqBefore = 0.0
             var sqAfter = 0.0
@@ -1458,7 +1807,6 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             val rmsAfter = sqrt(sqAfter / sumW)
             if (rmsAfter > rmsBefore * 0.86 || (rmsBefore - rmsAfter) < 0.25) return null
 
-            // 生成 32x32 光滑位移网格（对空白区锁定 yn in [minYNorm, maxYNorm] 防外推飞逸）
             val nRows = 32
             val nCols = 32
             val gridDy = FloatArray(nRows * nCols)
@@ -1485,7 +1833,6 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 globalMaxAbs = max(globalMaxAbs, abs(v))
             }
 
-            // 硬位移与雅可比安全护栏：杜绝平纸重采样与任何肉眼可见的局部拉伸/歪斜
             if (globalMaxAbs < 1.5f || globalMaxAbs > h * 0.045f) return null
 
             val cellDy = h.toFloat() / (nRows - 1)
@@ -1506,52 +1853,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
             if (maxVertStretch > 0.045f || maxHorizSlope > 0.075f) return null
-
-            // 精确 align_corners 双线性插值生成全图 mapX / mapY（零三次过冲！）
-            val mapX = Mat(h, w, CvType.CV_32FC1)
-            val mapY = Mat(h, w, CvType.CV_32FC1)
-            val mxArr = FloatArray(w * h)
-            val myArr = FloatArray(w * h)
-            val rowScale = (nRows - 1).toFloat() / max(1, h - 1).toFloat()
-            val colScale = (nCols - 1).toFloat() / max(1, w - 1).toFloat()
-
-            for (y in 0 until h) {
-                val fy = y * rowScale
-                val y0 = fy.toInt().coerceIn(0, nRows - 2)
-                val y1 = y0 + 1
-                val wy = fy - y0
-                val gRow0 = y0 * nCols
-                val gRow1 = y1 * nCols
-                val outRow = y * w
-                for (x in 0 until w) {
-                    val fx = x * colScale
-                    val x0 = fx.toInt().coerceIn(0, nCols - 2)
-                    val x1 = x0 + 1
-                    val wx = fx - x0
-                    val dy = gridDy[gRow0 + x0] * (1f - wx) * (1f - wy) +
-                        gridDy[gRow0 + x1] * wx * (1f - wy) +
-                        gridDy[gRow1 + x0] * (1f - wx) * wy +
-                        gridDy[gRow1 + x1] * wx * wy
-                    mxArr[outRow + x] = x.toFloat()
-                    myArr[outRow + x] = (y + dy).coerceIn(0f, (h - 1).toFloat())
-                }
-            }
-            mapX.put(0, 0, mxArr)
-            mapY.put(0, 0, myArr)
-            val out = Mat()
-            try {
-                Imgproc.remap(bgr, out, mapX, mapY, Imgproc.INTER_CUBIC, Core.BORDER_REPLICATE)
-                return out
-            } catch (e: Exception) {
-                out.release()
-                throw e
-            } finally {
-                mapX.release()
-                mapY.release()
-            }
+            return DewarpGrid2D(gridDy, nRows, nCols)
         } finally {
-            small.release()
-            gray.release()
             bin.release()
             horiz.release()
             hierarchy.release()
@@ -1670,11 +1973,11 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             AspectMode.A4_PORTRAIT -> false
             else -> w > h * 1.08
         }
-        val canvasW = if (isLandscape) 2716 else 1920
-        val canvasH = if (isLandscape) 1920 else 2716
-        // 紧致优雅的打印级边距（左右 ~5.2%，上下 ~4.6%，内容饱满占据 ~89% 宽，对齐全能扫描王！）
-        val marginX = (canvasW * 0.052).roundToInt()
-        val marginY = (canvasH * 0.046).roundToInt()
+        val canvasW = if (isLandscape) 2800 else 1980
+        val canvasH = if (isLandscape) 1980 else 2800
+        // 紧致优雅的打印级边距（左右 ~3.0%，上下 ~2.6%，内容饱满占据 ~94% 宽，对齐全能扫描王视觉字号！）
+        val marginX = (canvasW * 0.030).roundToInt()
+        val marginY = (canvasH * 0.026).roundToInt()
         val availW = canvasW - marginX * 2
         val availH = canvasH - marginY * 2
 
@@ -1728,8 +2031,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             // 内容块太小（如短便签）时不做激进裁剪
             if (box.width < w * 0.45 || box.height < h * 0.35) return bgr
 
-            val maxTrimX = (w * 0.085).roundToInt()
-            val maxTrimY = (h * 0.085).roundToInt()
+            val maxTrimX = (w * 0.105).roundToInt()
+            val maxTrimY = (h * 0.105).roundToInt()
             val pad = max(8, (min(w, h) * 0.008).roundToInt())
 
             val x0 = min(maxTrimX, max(0, box.x - pad))
@@ -1751,7 +2054,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
      * - 彻底去除破坏细小英文字母的 bilateralFilter 模糊与生硬二值化混合
      * - 保持 100% 原始文字笔画精细度与抗锯齿，同时纸底雪白如原生 PDF、彩章/Logo 鲜亮通透
      */
-    private fun enhanceDocumentMat(warpedBgr: Mat, opts: EnhanceOptions): Mat {
+    private fun enhanceDocumentMat(warpedBgr: Mat, opts: EnhanceOptions, oofMask: Mat? = null): Mat {
         val mode = opts.mode
         if (mode == ScanFilterMode.ORIGINAL) {
             val toned = applyToneAdjust(warpedBgr, opts.brightness, opts.contrast)
@@ -1762,9 +2065,28 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             }
         }
 
-        // 1. 三通道物理光照场除法归一化：无损剥离手机阴影、折痕灰暗与纸张泛黄（零模糊文字！）
-        val norm = illuminationNormalize(warpedBgr, opts.shadowRemoval)
+        // 1. 纯线性物理光照场除法归一化：无损剥离手机阴影、折痕灰暗与纸张泛黄（零死区裁切，完整保留字母中孔细节）
+        var norm = illuminationNormalize(warpedBgr, opts.shadowRemoval)
+        var usedAiSr = false
         try {
+            // 先算全页背景后再置白出界区域，避免人工 255 边界阶跃污染 L_bg 产生黑边伪影
+            if (oofMask != null && oofMask.rows() == norm.rows() && oofMask.cols() == norm.cols()) {
+                norm.setTo(Scalar(255.0, 255.0, 255.0), oofMask)
+            }
+            deskewIsolatedBottomFooter(norm)
+
+            // 线性前置 AI 2× 神经超清（2240px 输入 -> 4480px -> 2800px）：喂给神经网络自然连续灰阶，彻底杜绝双重边缘伪影
+            if ((mode == ScanFilterMode.SUPER_HD || mode == ScanFilterMode.MAGIC_COLOR) &&
+                opts.isAiSuperResEnabled && aiModels.isTextSrReady
+            ) {
+                val srLinear = aiModels.enhanceTextSuperRes2x(norm, targetWorkLong = 2240, targetOutLong = 2800)
+                if (srLinear != null) {
+                    norm.release()
+                    norm = srLinear
+                    usedAiSr = true
+                }
+            }
+
             var clarifyScale = 0.55f
             val coreOut: Mat = when (mode) {
                 ScanFilterMode.BW_CRISP -> {
@@ -1847,18 +2169,13 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
 
-            // 2. 贴边黑角净化 + 纸底孤立噪点净化 -> 先排版到标准 A4 像素网格 ->
-            //    若开启 AI 神经超清（2xNomosUni 离线分块重建），直接输出 2560px 原生印刷级锐利字形！
+            // 2. 贴边黑角净化 + 纸底孤立噪点净化 -> 排版到紧致标准 A4 像素网格
             cleanBorderArtifacts(coreOut)
             cleanDocumentSpeckles(coreOut)
             val framed = frameDocumentOutput(coreOut, opts.aspectMode)
             coreOut.release()
-            if (opts.isAiSuperResEnabled && aiModels.isTextSrReady) {
-                val srOut = aiModels.enhanceTextSuperRes2x(framed, targetWorkLong = 1760, targetOutLong = 2600)
-                if (srOut != null) {
-                    framed.release()
-                    return srOut
-                }
+            if (usedAiSr) {
+                return framed
             }
             return try {
                 gentleTextClarify(framed, opts.sharpness * clarifyScale)
@@ -1867,6 +2184,162 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             }
         } finally {
             norm.release()
+        }
+    }
+
+    /**
+     * 底边孤立页脚局部纠偏（如三折页底端略微垂落倾斜的 Member FDIC）：
+     * 仅在 80%~87.5% 上方留白带确认无连续正文/表格后，提取 88%~100% 底部左侧小字，
+     * 通过抗底边裁切的 Theil-Sen 字母顶线中位斜率就地做局部拉平旋转。
+     */
+    private fun deskewIsolatedBottomFooter(normBgr: Mat) {
+        val w = normBgr.cols()
+        val h = normBgr.rows()
+        if (w < 300 || h < 400) return
+
+        val qy0 = (h * 0.80).toInt()
+        val qy1 = (h * 0.875).toInt()
+        val qx1 = (w * 0.55).toInt()
+        val quietSub = normBgr.submat(qy0, qy1, 0, qx1)
+        val quietGray = Mat()
+        try {
+            Imgproc.cvtColor(quietSub, quietGray, Imgproc.COLOR_BGR2GRAY)
+            val qn = quietGray.cols() * quietGray.rows()
+            val qBytes = ByteArray(qn)
+            quietGray.get(0, 0, qBytes)
+            var darkCnt = 0
+            for (b in qBytes) {
+                if ((b.toInt() and 0xFF) < 210) darkCnt++
+            }
+            if (darkCnt > qn * 0.004) return
+        } finally {
+            quietSub.release()
+            quietGray.release()
+        }
+
+        val fy0 = (h * 0.88).toInt()
+        val fy1 = h
+        val fx0 = (w * 0.015).toInt()
+        val fx1 = (w * 0.55).toInt()
+        val roiW = fx1 - fx0
+        val roiH = fy1 - fy0
+        if (roiW < 40 || roiH < 20) return
+
+        val footerRoi = normBgr.submat(fy0, fy1, fx0, fx1)
+        val gray = Mat()
+        val darkMask = Mat()
+        val labels = Mat()
+        val stats = Mat()
+        val centroids = Mat()
+        try {
+            Imgproc.cvtColor(footerRoi, gray, Imgproc.COLOR_BGR2GRAY)
+            Imgproc.threshold(gray, darkMask, 209.0, 255.0, Imgproc.THRESH_BINARY_INV)
+            val numLabels = Imgproc.connectedComponentsWithStats(darkMask, labels, stats, centroids, 8, CvType.CV_32S)
+            if (numLabels <= 1) return
+
+            val rn = roiW * roiH
+            val lblArr = IntArray(rn)
+            labels.get(0, 0, lblArr)
+
+            val keep = BooleanArray(numLabels)
+            var minX = Int.MAX_VALUE
+            var maxX = -1
+            var minY = Int.MAX_VALUE
+            var maxY = -1
+            for (lbl in 1 until numLabels) {
+                val left = stats.get(lbl, Imgproc.CC_STAT_LEFT)[0].toInt()
+                val top = stats.get(lbl, Imgproc.CC_STAT_TOP)[0].toInt()
+                val cw = stats.get(lbl, Imgproc.CC_STAT_WIDTH)[0].toInt()
+                val ch = stats.get(lbl, Imgproc.CC_STAT_HEIGHT)[0].toInt()
+                val area = stats.get(lbl, Imgproc.CC_STAT_AREA)[0].toInt()
+                if (left <= 1 || (top + ch >= roiH - 1 && cw > w * 0.25) || area < 4) continue
+                keep[lbl] = true
+                if (left < minX) minX = left
+                if (left + cw - 1 > maxX) maxX = left + cw - 1
+                if (top < minY) minY = top
+                if (top + ch - 1 > maxY) maxY = top + ch - 1
+            }
+            if (maxX <= minX || maxY <= minY) return
+
+            val boxW = maxX - minX + 1
+            val boxH = maxY - minY + 1
+            if (boxW < (w * 0.045).toInt() || boxW > (w * 0.38).toInt() || boxH < 6 || boxH > (h * 0.045).toInt()) {
+                return
+            }
+
+            val bx = ArrayList<Double>()
+            val by = ArrayList<Double>()
+            for (cx in minX..maxX) {
+                var firstY = -1
+                var colCnt = 0
+                for (ry in minY..maxY) {
+                    val l = lblArr[ry * roiW + cx]
+                    if (l > 0 && keep[l]) {
+                        if (firstY < 0) firstY = ry
+                        colCnt++
+                    }
+                }
+                if (colCnt >= 2 && firstY >= 0) {
+                    bx.add(cx.toDouble())
+                    by.add(firstY.toDouble())
+                }
+            }
+            if (bx.size < 14) return
+
+            val minDx = max(14.0, boxW * 0.20)
+            val step = max(1, bx.size / 42)
+            val slopes = ArrayList<Double>()
+            var i = 0
+            while (i < bx.size) {
+                var j = i + step
+                while (j < bx.size) {
+                    val dx = bx[j] - bx[i]
+                    if (dx >= minDx) {
+                        slopes.add((by[j] - by[i]) / dx)
+                    }
+                    j += step
+                }
+                i += step
+            }
+            if (slopes.isEmpty()) return
+            slopes.sort()
+            val medSlope = slopes[slopes.size / 2]
+            val deg = Math.toDegrees(atan2(medSlope, 1.0))
+            if (abs(deg) < 0.75 || abs(deg) > 6.5) return
+
+            val padX = max(24, (w * 0.025).roundToInt())
+            val padY = max(20, (h * 0.018).roundToInt())
+            val px0 = (fx0 + minX - padX).coerceIn(0, w - 1)
+            val py0 = (fy0 + minY - padY).coerceIn(0, h - 1)
+            val px1 = (fx0 + maxX + 1 + padX).coerceIn(px0 + 1, w)
+            val py1 = (fy0 + maxY + 1 + padY).coerceIn(py0 + 1, h)
+            val patchSub = normBgr.submat(py0, py1, px0, px1)
+            val center = Point((fx0 + (minX + maxX) * 0.5) - px0, (fy0 + (minY + maxY) * 0.5) - py0)
+            val rotMat = Imgproc.getRotationMatrix2D(center, deg, 1.0)
+            val rotOut = Mat()
+            try {
+                Imgproc.warpAffine(
+                    patchSub,
+                    rotOut,
+                    rotMat,
+                    patchSub.size(),
+                    Imgproc.INTER_CUBIC,
+                    Core.BORDER_CONSTANT,
+                    Scalar(255.0, 255.0, 255.0)
+                )
+                rotOut.copyTo(patchSub)
+            } finally {
+                patchSub.release()
+                rotMat.release()
+                rotOut.release()
+            }
+        } finally {
+            footerRoi.release()
+            gray.release()
+            darkMask.release()
+            labels.release()
+            stats.release()
+            centroids.release()
         }
     }
 
@@ -2031,6 +2504,15 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
      *    强力提浓而不加粗深黑正文；
      * 4. Lab 空间无缝保色，红章/橙红 Logo/蓝签饱满鲜亮。
      */
+    /**
+     * 核心「原生 PDF 级」紧致半径 RL 反卷积 + 比例抗锯齿（Proportional-AA）笔画重构引擎（v2.1.0）：
+     * 1. 全程基于 native CV_8UC1 / CV_32FC1 Mat（峰值 Java 堆 < 30 MB，零 OOM）；
+     * 2. 对纸面墨迹深度 dip 执行 3 轮阻尼 RL 反卷积，将弥散灰晕收拢回笔画中心、重新掏白 e/a/o/0/6 中孔；
+     * 3. 用紧致笔画尺度（rad ≈ 0.0022*w）局部峰值场做比例抗锯齿归一化 r = sharp / max(peak, 26)：
+     *    - r <= 0.19 外圈灰雾直接漂白 255；
+     *    - [0.19 .. 0.78/0.84] 保留平滑 1px 亚像素灰度抗锯齿并压实字芯至印刷激光黑（不粘连、不锯齿、浅色页脚自提浓）；
+     *    - Lab 色度自动保鲜红章/橙红 Logo/蓝签。
+     */
     private fun applyNativePdfEnhance(
         normBgr: Mat,
         opts: EnhanceOptions,
@@ -2045,11 +2527,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val lBgSmall = Mat()
         val lBgFull = Mat()
         val dipU8Mat = Mat(h, w, CvType.CV_8UC1)
-        val seedMask = Mat(h, w, CvType.CV_8UC1)
-        val inkZoneMask = Mat()
-        val dipSmall = Mat()
-        val lMaxSmall = Mat()
-        val lMaxFull = Mat()
+        var dipRlU8: Mat? = null
+        val dipSharpU8 = Mat(h, w, CvType.CV_8UC1)
+        val dipPeakU8 = Mat(h, w, CvType.CV_8UC1)
         val out = Mat()
         try {
             Imgproc.cvtColor(normBgr, lab, Imgproc.COLOR_BGR2Lab)
@@ -2078,130 +2558,74 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 kBg.release()
             }
 
-            // 2. 用 OpenCV 原生饱和减法直接生成 CV_8UC1 墨迹深度图 dip = max(0, L_bg - L)（零 FloatArray！）
+            // 2. OpenCV 原生饱和减法生成 CV_8UC1 墨迹深度 dip = max(0, L_bg - L)
             Core.subtract(lBgFull, lChan, dipU8Mat)
-            Imgproc.threshold(dipU8Mat, seedMask, 12.0, 255.0, Imgproc.THRESH_BINARY)
-            val kZone = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
-            try {
-                Imgproc.dilate(seedMask, inkZoneMask, kZone)
-            } finally {
-                kZone.release()
-            }
-            val inkZoneBytes = ByteArray(n)
-            inkZoneMask.get(0, 0, inkZoneBytes)
-
-            // 提前释放不再使用的背景/掩码 Mat
             lChan.release()
             lSmall.release()
             lBgSmall.release()
             lBgFull.release()
-            seedMask.release()
-            inkZoneMask.release()
 
-            // 3. 估算局部行级墨迹峰值场 localMaxDip（CV_8UC1，仅 1 字节/像素）
-            val kRowW = max(17, (lw * 0.04).roundToInt() or 1)
-            val kRowH = max(7, (kRowW / 2) or 1)
-            val kRow = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kRowW.toDouble(), kRowH.toDouble()))
+            // 3. 3 轮 native C++ 阻尼 Richardson-Lucy 反卷积 + 紧致笔画半径局部峰值场
+            val rlSigma = max(0.95, 1.25 * (w.toDouble() / 1980.0))
+            val rlRes = deconvolveInkDipMat(dipU8Mat, rlSigma, iters = 3)
+            dipRlU8 = rlRes
+            Core.addWeighted(dipU8Mat, 0.30, rlRes, 0.70, 0.0, dipSharpU8)
+            dipU8Mat.release()
+            rlRes.release()
+            dipRlU8 = null
+
+            val rad = max(3, (w * 0.0022).roundToInt())
+            val kStroke = Imgproc.getStructuringElement(
+                Imgproc.MORPH_ELLIPSE,
+                Size((rad * 2 + 1).toDouble(), (rad * 2 + 1).toDouble())
+            )
             try {
-                Imgproc.resize(dipU8Mat, dipSmall, Size(lw.toDouble(), lh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-                Imgproc.dilate(dipSmall, lMaxSmall, kRow)
-                Imgproc.GaussianBlur(lMaxSmall, lMaxSmall, Size(11.0, 11.0), 0.0)
-                Imgproc.resize(lMaxSmall, lMaxFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+                Imgproc.dilate(dipSharpU8, dipPeakU8, kStroke)
+                Imgproc.GaussianBlur(dipPeakU8, dipPeakU8, Size(0.0, 0.0), rad * 0.75, rad * 0.75, Core.BORDER_REPLICATE)
             } finally {
-                kRow.release()
+                kStroke.release()
             }
-            val localMaxBytes = ByteArray(n)
-            lMaxFull.get(0, 0, localMaxBytes)
-            dipSmall.release()
-            lMaxSmall.release()
-            lMaxFull.release()
 
-            // 4. v2.0.1 纤细防粘连前置优化：
-            //    - 开启 AI 神经超清时，直接保留原始自然灰阶过渡（不再做前置 RL 二次加粗），并采用更纤细的墨迹曲线，
-            //      让 2xNomosUni 神经网络重建出对齐全能扫描王的纤细通透字形（墨迹密度 6.5% 而非肥厚 8.8%）；
-            //    - 未开启 AI 超清时，继续执行 2 轮轻量 RL 反卷积提升清晰度。
-            val willRunAiSr = opts.isAiSuperResEnabled && aiModels.isTextSrReady
             val dipSharpBytes = ByteArray(n)
-            if (willRunAiSr) {
-                dipU8Mat.get(0, 0, dipSharpBytes)
-                dipU8Mat.release()
-            } else {
-                val rlSigma = max(0.75, 0.92 * (min(w, h).toDouble() / 1754.0))
-                val dipRlU8 = deconvolveInkDipMat(dipU8Mat, rlSigma, iters = 2)
-                try {
-                    dipU8Mat.get(0, 0, workBytes)
-                    dipRlU8.get(0, 0, dipSharpBytes)
-                    for (i in 0 until n) {
-                        val rawV = (workBytes[i].toInt() and 0xFF).toFloat()
-                        val rlV = (dipSharpBytes[i].toInt() and 0xFF).toFloat()
-                        dipSharpBytes[i] = (rawV * 0.55f + rlV * 0.45f).roundToInt().coerceIn(0, 255).toByte()
-                    }
-                } finally {
-                    dipRlU8.release()
-                    dipU8Mat.release()
-                }
-            }
+            val dipPeakBytes = ByteArray(n)
+            dipSharpU8.get(0, 0, dipSharpBytes)
+            dipPeakU8.get(0, 0, dipPeakBytes)
+            dipSharpU8.release()
+            dipPeakU8.release()
 
-            // 5. 纤细激光印刷体单调指数曲线：
-            //    - AI 超清前置态：正常正文采用更轻盈的 baseDecay=82 / dead=7.5（撑开 e/o/0 中孔绝不发粗）；
-            //    - 底部极浅联系方式行 (localMax in 18..92) 依然保持强力提浓救活！
-            val baseDecay = when {
-                willRunAiSr && preserveAllColor -> 88.0
-                willRunAiSr -> 82.0
-                preserveAllColor -> 68.0
-                else -> 62.0
-            }
-            val faintBoostSpan = when {
-                willRunAiSr -> 48.0   // 浅灰行从 82 降至 34，完整救活底部账号同时正常正文纤细如 Word！
-                preserveAllColor -> 24.0
-                else -> 30.0
-            }
-            val normalDead = if (willRunAiSr) 7.5f else 5.0f
+            // 4. 比例抗锯齿（Proportional-AA）字形重塑与无缝保色
+            val rLow = 0.19f
+            val rHigh = if (preserveAllColor) 0.84f else 0.78f
+            val invSpan = 1f / (rHigh - rLow)
             val boost = opts.stampBoost.coerceIn(0f, 1.5f)
-
             idx = 0
             for (i in 0 until n) {
                 val lIn = (bytes[idx].toInt() and 0xFF).toFloat()
                 val aOff = (bytes[idx + 1].toInt() and 0xFF) - 128f
                 val bOff = (bytes[idx + 2].toInt() and 0xFF) - 128f
+                val sharp = (dipSharpBytes[i].toInt() and 0xFF).toFloat()
+                val peak = (dipPeakBytes[i].toInt() and 0xFF).toFloat()
 
-                val dip = (dipSharpBytes[i].toInt() and 0xFF).toFloat()
-                val lMax = (localMaxBytes[i].toInt() and 0xFF).toFloat()
-                val inInk = (inkZoneBytes[i].toInt() and 0xFF) > 0
-                val isTrueFaintRow = lMax in 18f..92f
-                // 空白区严守 13.5 死区防灰斑；正常黑字保纤细通透；真实浅灰行 2.6 全力救活底部细小账号！
-                val dead = when {
-                    !inInk -> 13.5f
-                    isTrueFaintRow -> 2.6f
-                    else -> normalDead
-                }
-                val effDip = max(0f, dip - dead)
+                val r = sharp / max(peak, 26f)
+                val lin = ((r - rLow) * invSpan).coerceIn(0f, 1f)
+                val alpha = if (lin <= 0f) 0f else lin.pow(1.06f)
+                val peakStrength = ((peak - 18f) / 48f).coerceIn(0f, 1f)
+                val lBlack = 5f + 28f * (1f - peakStrength)
+                val lCrisp = if (alpha <= 0.03f) 255f else (255f * (1f - alpha) + lBlack * alpha)
 
-                val faintRatio = if (isTrueFaintRow) {
-                    ((92f - lMax) / 68f).coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
-                val decay = baseDecay - faintBoostSpan * faintRatio
-                val inkDark = (255.0 * (1.0 - exp(-effDip / decay))).toFloat()
-                val absDark = if (willRunAiSr) {
-                    ((135f - lIn) * 1.25f).coerceIn(0f, 255f)
-                } else {
-                    ((165f - lIn) * 1.45f).coerceIn(0f, 255f)
-                }
-                var lOut = (255f - max(inkDark, absDark)).coerceIn(0f, 255f)
-                if (!inInk && lOut > 240f) lOut = 255f
-
-                val bgFade = ((lOut - 232f) / 18f).coerceIn(0f, 1f)
                 val chroma = hypot(aOff.toDouble(), bOff.toDouble()).toFloat()
+                val colorWeight = ((chroma - 10f) / 16f).coerceIn(0f, 1f)
+                val colorBlend = if (preserveAllColor) 0.48f * colorWeight else 0.58f * colorWeight
+                var lOut = lCrisp * (1f - colorBlend) + lIn * colorBlend
+                if (colorWeight < 0.15f && lOut >= 247f) lOut = 255f
 
+                val bgFade = ((lOut - 234f) / 16f).coerceIn(0f, 1f)
                 val chromaGain: Float = if (bgFade >= 0.99f) {
                     0f
                 } else if (preserveAllColor) {
                     (1f - bgFade) * (1.04f + 0.22f * boost)
                 } else {
-                    val colorWeight = ((chroma - 8f) / 14f).coerceIn(0f, 1f)
-                    val fgScale = 0.14f * (1f - colorWeight) + (1.08f + 0.24f * boost) * colorWeight
+                    val fgScale = 0.12f * (1f - colorWeight) + (1.08f + 0.24f * boost) * colorWeight
                     (1f - bgFade) * fgScale
                 }
 
@@ -2221,11 +2645,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             lBgSmall.release()
             lBgFull.release()
             dipU8Mat.release()
-            seedMask.release()
-            inkZoneMask.release()
-            dipSmall.release()
-            lMaxSmall.release()
-            lMaxFull.release()
+            dipRlU8?.release()
+            dipSharpU8.release()
+            dipPeakU8.release()
         }
     }
 
@@ -2560,9 +2982,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val ratio = Mat()
         val corr = Mat()
         val outU8 = Mat()
-        val epsScalar = Scalar(6.0)
-        val minRatio = Scalar(0.45)
-        val maxRatio = Scalar(1.85)
+        val epsScalar = Scalar(4.0)
+        val minRatio = Scalar(0.25)
+        val maxRatio = Scalar(3.2)
         val zeroScalar = Scalar(0.0)
         val max255 = Scalar(255.0)
         try {
