@@ -1060,6 +1060,11 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     (left >= w - borderBandX) || (top >= h - borderBandY)
                 val frameRatio = framePxCount[lbl].toFloat() / cnt.toFloat()
 
+                val isExactEdge = left <= 2 || top <= 2 || right >= w - 2 || bottom >= h - 2
+                // 保护贴近底边/顶边的孤立细小页脚字符（如 Member FDIC / 页码），不把小字当黑边误擦！
+                val isSmallFooterGlyph = !isExactEdge && cnt < 380 && cw < w * 0.05 && ch < h * 0.05
+                if (isSmallFooterGlyph) continue
+
                 val isFullBorderStrip = touchesEdge && frameRatio >= 0.85f
                 val isCornerTriangle = touchesEdge && cnt < totalArea * 0.045 && cw < w * 0.45 && ch < h * 0.45
                 val isDetachedStreak = insideThinBand && cnt < totalArea * 0.025 && max(cw, ch) < max(w, h) * 0.40
@@ -1336,7 +1341,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     val ynVal = (yMed / sh) * 2.0 - 1.0
                     val isRule = (ch <= sh * 0.012) && (cw >= sw * 0.30)
                     val spanRatio = cw.toDouble() / sw.toDouble()
-                    val lineW = (if (isRule) 2.5 else 1.0) * (0.5 + spanRatio)
+                    // 细表格横线赋 5.0x 锚定权重，消除普通文字上下伸部噪声干扰，把顶部标题与横线拉至 0.0° 直尺级水平
+                    val lineW = (if (isRule) 5.0 else 1.0) * (0.5 + spanRatio)
                     lineObsList.add(LineObs(xnObs, ynVal, yObsArr, lineW))
 
                     minXNorm = min(minXNorm, xsObs.first() / sw)
@@ -1450,7 +1456,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             if (sumW <= 1e-9) return null
             val rmsBefore = sqrt(sqBefore / sumW)
             val rmsAfter = sqrt(sqAfter / sumW)
-            if (rmsAfter > rmsBefore * 0.72 || (rmsBefore - rmsAfter) < 0.55) return null
+            if (rmsAfter > rmsBefore * 0.86 || (rmsBefore - rmsAfter) < 0.25) return null
 
             // 生成 32x32 光滑位移网格（对空白区锁定 yn in [minYNorm, maxYNorm] 防外推飞逸）
             val nRows = 32
@@ -1480,7 +1486,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             }
 
             // 硬位移与雅可比安全护栏：杜绝平纸重采样与任何肉眼可见的局部拉伸/歪斜
-            if (globalMaxAbs < 2.2f || globalMaxAbs > h * 0.045f) return null
+            if (globalMaxAbs < 1.5f || globalMaxAbs > h * 0.045f) return null
 
             val cellDy = h.toFloat() / (nRows - 1)
             val cellDx = w.toFloat() / (nCols - 1)
@@ -1848,7 +1854,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             val framed = frameDocumentOutput(coreOut, opts.aspectMode)
             coreOut.release()
             if (opts.isAiSuperResEnabled && aiModels.isTextSrReady) {
-                val srOut = aiModels.enhanceTextSuperRes2x(framed, targetWorkLong = 1280)
+                val srOut = aiModels.enhanceTextSuperRes2x(framed, targetWorkLong = 1760, targetOutLong = 2600)
                 if (srOut != null) {
                     framed.release()
                     return srOut
@@ -2110,29 +2116,47 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             lMaxSmall.release()
             lMaxFull.release()
 
-            // 4. v1.9.2 质量守恒轻量 RL 墨迹反卷积 + 稳健单调指数重建：
-            //    - 彻底移除误杀底部浅灰联系方式与 6pt 细小字母的 S 曲线下切门限；
-            //    - 温和 2 轮非负 RL 反卷积仅收拢微糊灰晕回笔划中心（墨迹总量守恒，绝不擦除浅字或咬断细笔划！）
+            // 4. v2.0.1 纤细防粘连前置优化：
+            //    - 开启 AI 神经超清时，直接保留原始自然灰阶过渡（不再做前置 RL 二次加粗），并采用更纤细的墨迹曲线，
+            //      让 2xNomosUni 神经网络重建出对齐全能扫描王的纤细通透字形（墨迹密度 6.5% 而非肥厚 8.8%）；
+            //    - 未开启 AI 超清时，继续执行 2 轮轻量 RL 反卷积提升清晰度。
+            val willRunAiSr = opts.isAiSuperResEnabled && aiModels.isTextSrReady
             val dipSharpBytes = ByteArray(n)
-            val rlSigma = max(0.75, 0.92 * (min(w, h).toDouble() / 1754.0))
-            val dipRlU8 = deconvolveInkDipMat(dipU8Mat, rlSigma, iters = 2)
-            try {
-                dipU8Mat.get(0, 0, workBytes)
-                dipRlU8.get(0, 0, dipSharpBytes)
-                for (i in 0 until n) {
-                    val rawV = (workBytes[i].toInt() and 0xFF).toFloat()
-                    val rlV = (dipSharpBytes[i].toInt() and 0xFF).toFloat()
-                    dipSharpBytes[i] = (rawV * 0.55f + rlV * 0.45f).roundToInt().coerceIn(0, 255).toByte()
-                }
-            } finally {
-                dipRlU8.release()
+            if (willRunAiSr) {
+                dipU8Mat.get(0, 0, dipSharpBytes)
                 dipU8Mat.release()
+            } else {
+                val rlSigma = max(0.75, 0.92 * (min(w, h).toDouble() / 1754.0))
+                val dipRlU8 = deconvolveInkDipMat(dipU8Mat, rlSigma, iters = 2)
+                try {
+                    dipU8Mat.get(0, 0, workBytes)
+                    dipRlU8.get(0, 0, dipSharpBytes)
+                    for (i in 0 until n) {
+                        val rawV = (workBytes[i].toInt() and 0xFF).toFloat()
+                        val rlV = (dipSharpBytes[i].toInt() and 0xFF).toFloat()
+                        dipSharpBytes[i] = (rawV * 0.55f + rlV * 0.45f).roundToInt().coerceIn(0, 255).toByte()
+                    }
+                } finally {
+                    dipRlU8.release()
+                    dipU8Mat.release()
+                }
             }
 
-            // 5. 回归 v1.6 经实战检验的单调指数墨迹曲线：
-            //    底部浅灰联系方式 (localMax in 18..92) 强力提浓还原；正常黑字纤细通透；纯白纸底零噪点！
-            val baseDecay = if (preserveAllColor) 68.0 else 62.0
-            val faintBoostSpan = if (preserveAllColor) 24.0 else 30.0
+            // 5. 纤细激光印刷体单调指数曲线：
+            //    - AI 超清前置态：正常正文采用更轻盈的 baseDecay=82 / dead=7.5（撑开 e/o/0 中孔绝不发粗）；
+            //    - 底部极浅联系方式行 (localMax in 18..92) 依然保持强力提浓救活！
+            val baseDecay = when {
+                willRunAiSr && preserveAllColor -> 88.0
+                willRunAiSr -> 82.0
+                preserveAllColor -> 68.0
+                else -> 62.0
+            }
+            val faintBoostSpan = when {
+                willRunAiSr -> 48.0   // 浅灰行从 82 降至 34，完整救活底部账号同时正常正文纤细如 Word！
+                preserveAllColor -> 24.0
+                else -> 30.0
+            }
+            val normalDead = if (willRunAiSr) 7.5f else 5.0f
             val boost = opts.stampBoost.coerceIn(0f, 1.5f)
 
             idx = 0
@@ -2145,11 +2169,11 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 val lMax = (localMaxBytes[i].toInt() and 0xFF).toFloat()
                 val inInk = (inkZoneBytes[i].toInt() and 0xFF) > 0
                 val isTrueFaintRow = lMax in 18f..92f
-                // 空白区严守 13.5 死区防灰斑；正常黑字 5.0 保纤细边缘；真实浅灰行 2.6 全力救活底部细小账号！
+                // 空白区严守 13.5 死区防灰斑；正常黑字保纤细通透；真实浅灰行 2.6 全力救活底部细小账号！
                 val dead = when {
                     !inInk -> 13.5f
                     isTrueFaintRow -> 2.6f
-                    else -> 5.0f
+                    else -> normalDead
                 }
                 val effDip = max(0f, dip - dead)
 
@@ -2160,7 +2184,11 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
                 val decay = baseDecay - faintBoostSpan * faintRatio
                 val inkDark = (255.0 * (1.0 - exp(-effDip / decay))).toFloat()
-                val absDark = ((165f - lIn) * 1.45f).coerceIn(0f, 255f)
+                val absDark = if (willRunAiSr) {
+                    ((135f - lIn) * 1.25f).coerceIn(0f, 255f)
+                } else {
+                    ((165f - lIn) * 1.45f).coerceIn(0f, 255f)
+                }
                 var lOut = (255f - max(inkDark, absDark)).coerceIn(0f, 255f)
                 if (!inInk && lOut > 240f) lOut = 255f
 

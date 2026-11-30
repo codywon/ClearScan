@@ -758,14 +758,15 @@ class OnnxAiModels(private val context: Context) {
 
     /**
      * 全离线 2× 神经文字去模糊与超分重建（2xNomosUni_compact_otf_medium.onnx，2.41 MB）：
-     * - 将输入文档整理至 targetWorkLong (默认 1280px -> 输出 2560px 原生 220+ DPI 超清印刷画质)；
-     * - 采用 256×256 + 16px 重叠边界分块推理，彻底消除拼接接缝，单块峰值内存 < 18 MB（零 OOM）；
-     * - 自动跳过纯白留白图块（最小像素 >= 246），半页空白表格提速近 2 倍且纸底保持绝对纯白 255！
+     * - v2.0.1 取消过度降采样：输入保持 targetWorkLong = 1760px（6pt 极小字保留完整字形像素，不再压成 5px 糊块），
+     *   2× 神经超分至 3520px 后经 INTER_AREA 超采样回落到 targetOutLong = 2600px，边缘极度纤细锐利；
+     * - 采用 320×320 + 16px 重叠边界分块推理，自动跳过纯白留白图块，单块峰值内存 < 26 MB（零 OOM）。
      */
     fun enhanceTextSuperRes2x(
         bgrMat: Mat,
-        targetWorkLong: Int = 1280,
-        tileSize: Int = 256,
+        targetWorkLong: Int = 1760,
+        targetOutLong: Int = 2600,
+        tileSize: Int = 320,
         pad: Int = 16
     ): Mat? {
         val session = ensureTextSr() ?: return null
@@ -775,16 +776,13 @@ class OnnxAiModels(private val context: Context) {
 
         val longSide = max(srcW, srcH)
         val workMat = Mat()
-        val ownsWork: Boolean
         if (longSide > targetWorkLong) {
             val s = targetWorkLong.toDouble() / longSide.toDouble()
             val ww = max(64, (srcW * s).toInt())
             val wh = max(64, (srcH * s).toInt())
             Imgproc.resize(bgrMat, workMat, Size(ww.toDouble(), wh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-            ownsWork = true
         } else {
             bgrMat.copyTo(workMat)
-            ownsWork = true
         }
 
         val w = workMat.cols()
@@ -886,13 +884,24 @@ class OnnxAiModels(private val context: Context) {
                 }
                 y0 += tileSize
             }
+            // 超采样抗锯齿回落到标准打印级分辨率（~230-240 DPI），线条极度顺滑纤细且文件小巧
+            val srLong = max(outMat.cols(), outMat.rows())
+            if (targetOutLong in 800 until srLong) {
+                val ds = targetOutLong.toDouble() / srLong.toDouble()
+                val fw = max(64, (outMat.cols() * ds).toInt())
+                val fh = max(64, (outMat.rows() * ds).toInt())
+                val finalMat = Mat()
+                Imgproc.resize(outMat, finalMat, Size(fw.toDouble(), fh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                outMat.release()
+                return finalMat
+            }
             return outMat
         } catch (e: Exception) {
             Log.w(TAG, "Text-SR 2x inference error", e)
             outMat.release()
             return null
         } finally {
-            if (ownsWork) workMat.release()
+            workMat.release()
         }
     }
 
