@@ -36,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.AddAPhoto
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -117,6 +118,7 @@ fun DocumentDetailScreen(
     initialPageIndex: Int,
     repository: DocumentRepository,
     uvDocReady: Boolean,
+    textSrReady: Boolean = false,
     onBack: () -> Unit,
     onRename: (String) -> Unit,
     onOpenCrop: (pageId: String) -> Unit,
@@ -252,24 +254,63 @@ fun DocumentDetailScreen(
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                             )
                         }
-                    } else if (currentPage.options.dewarp) {
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
-                        ) {
-                            val badgeText = when (currentPage.dewarpEngine) {
-                                "uvdoc+textline" -> "AI 曲面 + 行基线精展平"
-                                "textline_2d" -> "已自动拉平弯曲文字行"
-                                "uvdoc_onnx" -> "已开启 AI 曲面展平"
-                                "flat_auto" -> "已自动纠偏 · 工整成品"
-                                else -> "已开启智能展平"
+                    } else {
+                        if (currentPage.options.dewarp) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+                            ) {
+                                val badgeText = when (currentPage.dewarpEngine) {
+                                    "uvdoc+textline" -> "AI 曲面 + 行基线精展平"
+                                    "textline_2d" -> "已自动拉平弯曲文字行"
+                                    "uvdoc_onnx" -> "已开启 AI 曲面展平"
+                                    "flat_auto" -> "已自动纠偏 · 工整成品"
+                                    else -> "已开启智能展平"
+                                }
+                                Text(
+                                    text = badgeText,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
                             }
-                            Text(
-                                text = badgeText,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
+                        }
+                        if (textSrReady && currentPage.options.mode != ScanFilterMode.ORIGINAL) {
+                            val srOn = currentPage.options.isAiSuperResEnabled
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (srOn) EmeraldPrimary.copy(alpha = 0.92f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        val nextSr = !srOn
+                                        onUpdateOptions(
+                                            currentPage.id,
+                                            currentPage.options.copy(aiSuperRes = nextSr),
+                                            if (nextSr) "AI 神经超清重建字迹中…" else "关闭 AI 神经超清…"
+                                        )
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(13.dp),
+                                        tint = if (srOn) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = if (srOn) "AI 超清 · 开" else "AI 超清 · 关",
+                                        color = if (srOn) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1066,6 +1107,7 @@ private fun FineTuneSheet(
     var contrast by remember { mutableFloatStateOf(initial.contrast) }
     var brightness by remember { mutableFloatStateOf(initial.brightness.toFloat()) }
     var dewarp by remember { mutableStateOf(initial.dewarp) }
+    var aiSuperRes by remember { mutableStateOf(initial.isAiSuperResEnabled) }
     var aspect by remember { mutableStateOf(initial.aspectMode) }
 
     ModalBottomSheet(
@@ -1094,6 +1136,7 @@ private fun FineTuneSheet(
                     contrast = 1.0f
                     brightness = 0f
                     dewarp = true
+                    aiSuperRes = true
                     aspect = AspectMode.A4_AUTO
                 }) { Text("恢复全自动") }
             }
@@ -1108,6 +1151,18 @@ private fun FineTuneSheet(
                     Text("自动拉平厚书装订弯折与褶皱纸张", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(checked = dewarp, onCheckedChange = { dewarp = it })
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("AI 神经超清修复 (2× Text-SR)", fontWeight = FontWeight.SemiBold)
+                    Text("离线神经网络重建模糊/失焦细小文字为激光印刷体", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = aiSuperRes, onCheckedChange = { aiSuperRes = it })
             }
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1136,6 +1191,7 @@ private fun FineTuneSheet(
                             contrast = contrast,
                             brightness = brightness.roundToInt(),
                             dewarp = dewarp,
+                            aiSuperRes = aiSuperRes,
                             aspectModeId = aspect.id
                         )
                     )

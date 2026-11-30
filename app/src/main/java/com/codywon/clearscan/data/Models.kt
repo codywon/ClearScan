@@ -55,6 +55,7 @@ data class QuadPoint(
 data class EnhanceOptions(
     val modeId: String = ScanFilterMode.SUPER_HD.id,
     val dewarp: Boolean = true,
+    val aiSuperRes: Boolean? = true,  // nullable 兼容旧版 Gson 数据（缺省视为 true）
     val rotation: Int = 0,
     val brightness: Int = 0,          // -40..40
     val contrast: Float = 1.0f,       // 0.5..2.0
@@ -65,6 +66,7 @@ data class EnhanceOptions(
 ) {
     val mode: ScanFilterMode get() = ScanFilterMode.fromId(modeId)
     val aspectMode: AspectMode get() = AspectMode.fromId(aspectModeId)
+    val isAiSuperResEnabled: Boolean get() = aiSuperRes ?: true
 }
 
 @Immutable

@@ -1841,11 +1841,19 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
             }
 
-            // 2. 贴边黑角净化 + 纸底孤立噪点净化 -> 先排版到目标 254 DPI A4 像素网格 -> 最后做原生分辨率微距提锐（杜绝缩放二次揉糊！）
+            // 2. 贴边黑角净化 + 纸底孤立噪点净化 -> 先排版到标准 A4 像素网格 ->
+            //    若开启 AI 神经超清（2xNomosUni 离线分块重建），直接输出 2560px 原生印刷级锐利字形！
             cleanBorderArtifacts(coreOut)
             cleanDocumentSpeckles(coreOut)
             val framed = frameDocumentOutput(coreOut, opts.aspectMode)
             coreOut.release()
+            if (opts.isAiSuperResEnabled && aiModels.isTextSrReady) {
+                val srOut = aiModels.enhanceTextSuperRes2x(framed, targetWorkLong = 1280)
+                if (srOut != null) {
+                    framed.release()
+                    return srOut
+                }
+            }
             return try {
                 gentleTextClarify(framed, opts.sharpness * clarifyScale)
             } finally {

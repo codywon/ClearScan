@@ -36,7 +36,8 @@ data class MainUiState(
     val busyMessage: String? = null,
     val toastMessage: String? = null,
     val docAlignerReady: Boolean = false,
-    val uvDocReady: Boolean = false
+    val uvDocReady: Boolean = false,
+    val textSrReady: Boolean = false
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -49,7 +50,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         MainUiState(
             documents = repository.listDocuments(),
             docAlignerReady = aiModels.isDocAlignerReady,
-            uvDocReady = aiModels.isUvDocReady
+            uvDocReady = aiModels.isUvDocReady,
+            textSrReady = aiModels.isTextSrReady
         )
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()

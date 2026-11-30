@@ -191,14 +191,16 @@ fun CameraScreen(
         )
     }
 
-    // 锁边初步稳定时自动对文档中心触发精准对焦（提前 ~600ms 锁定中心景深，避免上半页轻微失焦发虚！）
-    LaunchedEffect(liveState.stabilityProgress >= 0.18f, isCapturing) {
+    // 锁边初步稳定或检测到画面偏虚时自动对文档中心触发精准对焦（提前锁定整页中心景深，避免上半页失焦发虚！）
+    LaunchedEffect(liveState.stabilityProgress >= 0.18f, liveState.isSharp, isCapturing) {
         val q = liveState.quad
-        if (q != null && q.size == 4 && liveState.stabilityProgress >= 0.18f && !isCapturing &&
+        val needAf = !liveState.isSharp || liveState.stabilityProgress >= 0.18f
+        if (q != null && q.size == 4 && needAf && !isCapturing &&
             liveState.frameWidth > 0 && liveState.frameHeight > 0
         ) {
             val now = SystemClock.elapsedRealtime()
-            if (now - lastAutoFocusMs > 1800L) {
+            val cooldown = if (!liveState.isSharp) 1200L else 1800L
+            if (now - lastAutoFocusMs > cooldown) {
                 val pv = previewViewRef
                 val cam = cameraRef
                 if (pv != null && cam != null && pv.width > 0 && pv.height > 0) {
@@ -494,6 +496,7 @@ fun CameraScreen(
 
         // 底部一体化区域：智能状态胶囊 + 单页/多页模式栏 + 严格居中三列快门栏（杜绝硬编码高度遮挡）
         val statusTip = when {
+            liveState.quad != null && !liveState.isSharp -> "画面偏虚，正在自动对焦请稳住手机…"
             liveState.isLocked && autoCapture -> "已自动锁边，正在清晰拍摄…"
             liveState.quad != null && autoCapture -> "已锁定文档边缘，请稳住手机自动拍"
             liveState.quad != null -> "已锁定文档边缘，点击快门拍摄"

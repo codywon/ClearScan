@@ -79,15 +79,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/assets/models
-          key: clearscan-onnx-models-v1
+          key: clearscan-onnx-models-v2
 
-      - name: Fetch Offline ONNX Models (DocAligner + UVDoc)
+      - name: Fetch Offline ONNX Models (DocAligner + UVDoc + 2xNomosUni Text-SR)
         if: steps.cache-models.outputs.cache-hit != 'true'
         run: |
           mkdir -p app/src/main/assets/models
           curl -fL --retry 3 \
             "https://huggingface.co/7rplus/pagescan-weights/resolve/main/lcnet100_h_e_bifpn_256_fp32.onnx" \
             -o app/src/main/assets/models/lcnet100_h_e_bifpn_256_fp32.onnx
+
+          curl -fL --retry 3 \
+            "https://huggingface.co/notaneimu/onnx-image-models/resolve/main/2xNomosUni_compact_otf_medium.onnx" \
+            -o app/src/main/assets/models/text_sr_2x.onnx
 
           python3 - << 'PY'
           import json, urllib.request, zipfile, io, pathlib
@@ -99,6 +103,8 @@ jobs:
               out = pathlib.Path("app/src/main/assets/models/uvdoc.onnx")
               out.write_bytes(zf.read(member))
               print(f"Extracted {member} -> {out} ({out.stat().st_size / 1e6:.2f} MB)")
+          sr_size = pathlib.Path("app/src/main/assets/models/text_sr_2x.onnx").stat().st_size
+          assert sr_size > 1_000_000, f"text_sr_2x.onnx unexpectedly small: {sr_size}"
           PY
           ls -lh app/src/main/assets/models
 

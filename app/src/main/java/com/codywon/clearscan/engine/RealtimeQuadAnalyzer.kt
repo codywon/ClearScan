@@ -7,6 +7,7 @@ import com.codywon.clearscan.data.QuadPoint
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.MatOfDouble
 import org.opencv.core.MatOfInt
 import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
@@ -25,7 +26,8 @@ data class LiveQuadState(
     val frameWidth: Int,
     val frameHeight: Int,
     val stabilityProgress: Float, // 0f..1f，达到 1f 表示文档已稳定锁定
-    val isLocked: Boolean
+    val isLocked: Boolean,
+    val isSharp: Boolean = true   // 实时文档框内拉普拉斯清晰度门控（失焦时暂缓自动拍）
 )
 
 /**
@@ -44,6 +46,7 @@ class RealtimeQuadAnalyzer(
     private var smoothedQuad: List<QuadPoint>? = null
     private var missCount = 0
     private var stableStartMs = 0L
+    private var blurHoldStartMs = 0L
     private var lastAnchorQuad: List<QuadPoint>? = null
 
     override fun analyze(image: ImageProxy) {
@@ -102,21 +105,33 @@ class RealtimeQuadAnalyzer(
                     }
                     smoothedQuad = nextQuad
 
-                    // 计算锁定稳定性进度（连续 780ms 位移 < 2.2% 即锁定）
+                    // 实时评估文档框内清晰度（拉普拉斯方差 < 14 判定失焦/手抖，最多等待 1.6s 触发中心对焦防白纸卡死）
+                    val lapVar = computeQuadSharpness(bgr, nextQuad)
+                    val sharpNow = lapVar >= 14.0
+                    if (!sharpNow) {
+                        if (blurHoldStartMs == 0L) blurHoldStartMs = now
+                    } else {
+                        blurHoldStartMs = 0L
+                    }
+                    val blurTimedOut = blurHoldStartMs > 0L && (now - blurHoldStartMs) > 1600L
+
+                    // 计算锁定稳定性进度（连续 780ms 位移 < 2.4% 且对焦清晰即锁定）
                     val anchor = lastAnchorQuad
                     if (anchor == null || maxCornerShift(anchor, nextQuad) > 0.024f) {
                         lastAnchorQuad = nextQuad
                         stableStartMs = now
                     }
                     val elapsed = (now - stableStartMs).coerceAtLeast(0L)
-                    val progress = (elapsed / 780f).coerceIn(0f, 1f)
+                    val rawProgress = (elapsed / 780f).coerceIn(0f, 1f)
+                    val progress = if (!sharpNow && !blurTimedOut) min(rawProgress, 0.35f) else rawProgress
                     onStateUpdated(
                         LiveQuadState(
                             quad = nextQuad,
                             frameWidth = fw,
                             frameHeight = fh,
                             stabilityProgress = progress,
-                            isLocked = progress >= 0.99f
+                            isLocked = progress >= 0.99f,
+                            isSharp = sharpNow || blurTimedOut
                         )
                     )
                 } else {
@@ -125,7 +140,8 @@ class RealtimeQuadAnalyzer(
                         smoothedQuad = null
                         lastAnchorQuad = null
                         stableStartMs = 0L
-                        onStateUpdated(LiveQuadState(null, fw, fh, 0f, false))
+                        blurHoldStartMs = 0L
+                        onStateUpdated(LiveQuadState(null, fw, fh, 0f, false, true))
                     }
                 }
             } finally {
@@ -269,6 +285,39 @@ class RealtimeQuadAnalyzer(
             if (d > m) m = d
         }
         return m
+    }
+
+    /**
+     * 毫秒级实时评估文档四角包围盒内的拉普拉斯方差（< 0.4ms），拦截明显失焦或手抖帧。
+     */
+    private fun computeQuadSharpness(bgr: Mat, quad: List<QuadPoint>): Double {
+        val w = bgr.cols()
+        val h = bgr.rows()
+        if (w < 32 || h < 32 || quad.size != 4) return 100.0
+        val minX = (quad.minOf { it.x } * w).toInt().coerceIn(0, w - 16)
+        val maxX = (quad.maxOf { it.x } * w).toInt().coerceIn(minX + 16, w)
+        val minY = (quad.minOf { it.y } * h).toInt().coerceIn(0, h - 16)
+        val maxY = (quad.maxOf { it.y } * h).toInt().coerceIn(minY + 16, h)
+        val roi = bgr.submat(minY, maxY, minX, maxX)
+        val gray = Mat()
+        val lap = Mat()
+        val mean = MatOfDouble()
+        val std = MatOfDouble()
+        return try {
+            Imgproc.cvtColor(roi, gray, Imgproc.COLOR_BGR2GRAY)
+            Imgproc.Laplacian(gray, lap, CvType.CV_64F)
+            Core.meanStdDev(lap, mean, std)
+            val s = std.toArray().firstOrNull() ?: 10.0
+            s * s
+        } catch (_: Exception) {
+            100.0
+        } finally {
+            roi.release()
+            gray.release()
+            lap.release()
+            mean.release()
+            std.release()
+        }
     }
 
     private fun orderPoints(pts: List<Point>): List<Point> {

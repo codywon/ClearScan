@@ -162,6 +162,7 @@ private fun ClearScanRoot(vm: MainViewModel = viewModel()) {
                             initialPageIndex = route.initialPageIndex,
                             repository = vm.repository,
                             uvDocReady = state.uvDocReady,
+                            textSrReady = state.textSrReady,
                             onBack = { vm.openLibrary() },
                             onRename = { newTitle -> vm.renameDocument(doc.id, newTitle) },
                             onOpenCrop = { pageId -> vm.openCrop(doc.id, pageId) },
