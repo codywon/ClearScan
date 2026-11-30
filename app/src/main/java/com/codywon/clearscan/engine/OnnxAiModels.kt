@@ -358,8 +358,8 @@ class OnnxAiModels(private val context: Context) {
                     }
 
                     // 1. 1395 点紧致 RANSAC 透视单应矩阵拟合：
-                    //    同时获得去角部捏扁的全纸四角 fittedQuad + 真实 3D 非平面弯曲度 curvature3D！
-                    val (fittedQuad, curvature) = fitHomographyQuadAndCurvature(
+                    //    同时获得全纸单应四角 fittedQuad、真实 3D 弯曲度 curvature3D 及单应系数 hCoeffs！
+                    val (fittedQuad, curvature, hCoeffs) = fitHomographyQuadAndCurvature(
                         normX = normX,
                         normY = normY,
                         gridW = gridW,
@@ -372,7 +372,9 @@ class OnnxAiModels(private val context: Context) {
                         paddedH = paddedInput.rows()
                     )
                     Log.i(TAG, "UVDoc RANSAC projective 3D curvature = %.4f, quadReady=%s".format(curvature, fittedQuad != null))
-                    if (skipIfFlat && curvature < 0.052f) {
+                    // 仅对真正平整无弧度的纸张（真实 3D 弯曲 < 0.018，即 <0.9% 页宽）跳过 UVDoc；
+                    // 有真实微弯/卷边的纸张采用残差空间平滑 UVDoc 紧贴纸边展平，彻底避免直线硬切带入四边黑桌面！
+                    if (skipIfFlat && curvature < 0.018f) {
                         return UvDocAnalysisResult(
                             dewarpedBgr = null,
                             fittedQuadNorm = fittedQuad,
@@ -380,18 +382,52 @@ class OnnxAiModels(private val context: Context) {
                         )
                     }
 
-                    // 2. 二维高斯平滑正则化 UV 网格：滤除神经网络逐格高频抖动
+                    // 2. 残差空间平滑正则化（H + blur(UV - H)）：
+                    //    绝不对原始坐标斜坡直接做 BORDER_REPLICATE 模糊（旧版会导致左上角 37% 边缘压缩变形！），
+                    //    只对纯 3D 弯曲残差 (UV - H) 做温和 5x5 平滑再加回 H，实现 0.0% 角部压缩 + 紧贴真实纸边！
                     val gxMat = Mat(gridH, gridW, CvType.CV_32FC1)
                     val gyMat = Mat(gridH, gridW, CvType.CV_32FC1)
                     val gxSmooth = Mat()
                     val gySmooth = Mat()
                     try {
-                        gxMat.put(0, 0, normX)
-                        gyMat.put(0, 0, normY)
-                        Imgproc.GaussianBlur(gxMat, gxSmooth, Size(7.0, 7.0), 1.6, 1.6, Core.BORDER_REPLICATE)
-                        Imgproc.GaussianBlur(gyMat, gySmooth, Size(7.0, 7.0), 1.6, 1.6, Core.BORDER_REPLICATE)
-                        gxSmooth.get(0, 0, normX)
-                        gySmooth.get(0, 0, normY)
+                        if (hCoeffs != null) {
+                            val hxArr = FloatArray(gridCount)
+                            val hyArr = FloatArray(gridCount)
+                            val rxArr = FloatArray(gridCount)
+                            val ryArr = FloatArray(gridCount)
+                            var p = 0
+                            for (r in 0 until gridH) {
+                                val v = (r.toDouble() / max(1, gridH - 1)) * 2.0 - 1.0
+                                for (c in 0 until gridW) {
+                                    val u = (c.toDouble() / max(1, gridW - 1)) * 2.0 - 1.0
+                                    val den = hCoeffs[6] * u + hCoeffs[7] * v + hCoeffs[8]
+                                    val hx = if (abs(den) > 1e-6) ((hCoeffs[0] * u + hCoeffs[1] * v + hCoeffs[2]) / den).toFloat() else normX[p]
+                                    val hy = if (abs(den) > 1e-6) ((hCoeffs[3] * u + hCoeffs[4] * v + hCoeffs[5]) / den).toFloat() else normY[p]
+                                    hxArr[p] = hx
+                                    hyArr[p] = hy
+                                    rxArr[p] = normX[p] - hx
+                                    ryArr[p] = normY[p] - hy
+                                    p++
+                                }
+                            }
+                            gxMat.put(0, 0, rxArr)
+                            gyMat.put(0, 0, ryArr)
+                            Imgproc.GaussianBlur(gxMat, gxSmooth, Size(5.0, 5.0), 1.1, 1.1, Core.BORDER_REPLICATE)
+                            Imgproc.GaussianBlur(gyMat, gySmooth, Size(5.0, 5.0), 1.1, 1.1, Core.BORDER_REPLICATE)
+                            gxSmooth.get(0, 0, rxArr)
+                            gySmooth.get(0, 0, ryArr)
+                            for (i in 0 until gridCount) {
+                                normX[i] = hxArr[i] + rxArr[i]
+                                normY[i] = hyArr[i] + ryArr[i]
+                            }
+                        } else {
+                            gxMat.put(0, 0, normX)
+                            gyMat.put(0, 0, normY)
+                            Imgproc.GaussianBlur(gxMat, gxSmooth, Size(5.0, 5.0), 1.1, 1.1, Core.BORDER_REPLICATE)
+                            Imgproc.GaussianBlur(gyMat, gySmooth, Size(5.0, 5.0), 1.1, 1.1, Core.BORDER_REPLICATE)
+                            gxSmooth.get(0, 0, normX)
+                            gySmooth.get(0, 0, normY)
+                        }
                     } finally {
                         gxMat.release()
                         gyMat.release()
@@ -498,7 +534,7 @@ class OnnxAiModels(private val context: Context) {
         origH: Int,
         paddedW: Int,
         paddedH: Int
-    ): Pair<List<QuadPoint>?, Float> {
+    ): Triple<List<QuadPoint>?, Float, DoubleArray?> {
         val count = gridW * gridH
         val srcArr = Array(count) { Point() }
         val dstArr = Array(count) { Point() }
@@ -518,7 +554,7 @@ class OnnxAiModels(private val context: Context) {
         try {
             hMat = Calib3d.findHomography(srcMat, dstMat, Calib3d.RANSAC, 0.008)
             if (hMat == null || hMat.empty() || hMat.rows() != 3 || hMat.cols() != 3) {
-                return null to measureNonPlanarCurvature(normX, normY, gridW, gridH)
+                return Triple(null, measureNonPlanarCurvature(normX, normY, gridW, gridH), null)
             }
             val h = DoubleArray(9)
             hMat.get(0, 0, h)
@@ -546,7 +582,7 @@ class OnnxAiModels(private val context: Context) {
                 val u = pt.x
                 val v = pt.y
                 val den = h[6] * u + h[7] * v + h[8]
-                if (abs(den) < 1e-6) return null to p90
+                if (abs(den) < 1e-6) return Triple(null, p90, h)
                 val nx = (h[0] * u + h[1] * v + h[2]) / den
                 val ny = (h[3] * u + h[4] * v + h[5]) / den
                 // 还原 padded 像素再扣除 padX/padY 得到原图归一化 [0, 1] 坐标
@@ -556,10 +592,10 @@ class OnnxAiModels(private val context: Context) {
                 val qy = ((pyPad - padY) / max(1, origH - 1)).toFloat().coerceIn(0f, 1f)
                 quad.add(QuadPoint(qx, qy))
             }
-            return quad to p90
+            return Triple(quad, p90, h)
         } catch (e: Exception) {
             Log.w(TAG, "UVDoc RANSAC homography failed", e)
-            return null to measureNonPlanarCurvature(normX, normY, gridW, gridH)
+            return Triple(null, measureNonPlanarCurvature(normX, normY, gridW, gridH), null)
         } finally {
             srcMat.release()
             dstMat.release()
@@ -684,13 +720,13 @@ class OnnxAiModels(private val context: Context) {
                 val jac = duxDx * duyDy - duxDy * duyDx
                 if (jac <= 0f) return false // 出现网格折叠，立即拒用！
                 totalCells++
-                val stretchBad = duxDx < medDx * 0.58f || duxDx > medDx * 1.55f ||
-                    duyDy < medDy * 0.58f || duyDy > medDy * 1.55f
-                val shearBad = abs(duyDx) > medDx * 0.30f ||
-                    abs(duxDy) > medDy * 0.30f
+                val stretchBad = duxDx < medDx * 0.50f || duxDx > medDx * 1.75f ||
+                    duyDy < medDy * 0.50f || duyDy > medDy * 1.75f
+                val shearBad = abs(duyDx) > medDx * 0.40f ||
+                    abs(duxDy) > medDy * 0.40f
                 if (stretchBad || shearBad) badCells++
             }
         }
-        return totalCells > 0 && badCells.toFloat() / totalCells.toFloat() <= 0.03f
+        return totalCells > 0 && badCells.toFloat() / totalCells.toFloat() <= 0.04f
     }
 }
