@@ -3,6 +3,7 @@ package com.codywon.clearscan
 import android.app.Application
 import android.util.Log
 import com.codywon.clearscan.data.DocumentRepository
+import com.codywon.clearscan.engine.OcrVectorRefiner
 import com.codywon.clearscan.engine.OnnxAiModels
 import com.codywon.clearscan.engine.ScannerEngine
 import org.opencv.android.OpenCVLoader
@@ -24,7 +25,7 @@ class ClearScanApp : Application() {
         Log.i("ClearScanApp", "OpenCVLoader.initLocal() = $ok")
 
         aiModels = OnnxAiModels(this)
-        scannerEngine = ScannerEngine(aiModels)
+        scannerEngine = ScannerEngine(aiModels, OcrVectorRefiner())
         repository = DocumentRepository(this, scannerEngine)
     }
 }

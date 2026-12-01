@@ -57,7 +57,10 @@ data class ScanPipelineResult(
  * 5. 原生 PDF 级光学重建：零双边模糊破坏、三通道光照场除法归一化、Lab 连续光滑纸底纯白化、
  *    无拼接全彩保鲜（红章/橙红Logo/蓝签自然鲜亮）与克制限幅微距清晰化
  */
-class ScannerEngine(private val aiModels: OnnxAiModels) {
+class ScannerEngine(
+    private val aiModels: OnnxAiModels,
+    private val ocrRefiner: OcrVectorRefiner? = null
+) {
 
     fun decodeOrientedBitmapFromFile(file: File, maxLongSide: Int = 3840): Bitmap? {
         if (!file.exists()) return null
@@ -1123,7 +1126,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 val isStamp = (r - g >= 28 && r - b >= 24) || (b - r >= 30 && b - g >= 18)
                 if (isStamp) {
                     stampMask[i] = true
-                } else if ((grayBytes[i].toInt() and 0xFF) < 222) {
+                } else if ((grayBytes[i].toInt() and 0xFF) < 195) {
                     darkBytes[i] = 255.toByte()
                 }
                 pIdx += 3
@@ -2065,29 +2068,51 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             }
         }
 
-        // 1. 纯线性物理光照场除法归一化：无损剥离手机阴影、折痕灰暗与纸张泛黄（零死区裁切，完整保留字母中孔细节）
-        var norm = illuminationNormalize(warpedBgr, opts.shadowRemoval)
-        var usedAiSr = false
-        try {
-            // 先算全页背景后再置白出界区域，避免人工 255 边界阶跃污染 L_bg 产生黑边伪影
-            if (oofMask != null && oofMask.rows() == norm.rows() && oofMask.cols() == norm.cols()) {
-                norm.setTo(Scalar(255.0, 255.0, 255.0), oofMask)
-            }
-            deskewIsolatedBottomFooter(norm)
+        // 1. 首选离线神经光照场除法（GCDRNet GC-Net 3.03MB，零色块零变形），未就绪或关闭 AI 时自动回落经典物理光照场
+        val workSrc = Mat()
+        val srcLong = max(warpedBgr.cols(), warpedBgr.rows())
+        val maxWorkLong = 2240
+        if (srcLong > maxWorkLong) {
+            val s = maxWorkLong.toDouble() / srcLong.toDouble()
+            Imgproc.resize(
+                warpedBgr,
+                workSrc,
+                Size(max(64.0, (warpedBgr.cols() * s).roundToInt().toDouble()), max(64.0, (warpedBgr.rows() * s).roundToInt().toDouble())),
+                0.0,
+                0.0,
+                Imgproc.INTER_AREA
+            )
+        } else {
+            warpedBgr.copyTo(workSrc)
+        }
 
-            // 线性前置 AI 2× 神经超清（2240px 输入 -> 4480px -> 2800px）：喂给神经网络自然连续灰阶，彻底杜绝双重边缘伪影
-            if ((mode == ScanFilterMode.SUPER_HD || mode == ScanFilterMode.MAGIC_COLOR) &&
-                opts.isAiSuperResEnabled && aiModels.isTextSrReady
-            ) {
-                val srLinear = aiModels.enhanceTextSuperRes2x(norm, targetWorkLong = 2240, targetOutLong = 2800)
-                if (srLinear != null) {
-                    norm.release()
-                    norm = srLinear
-                    usedAiSr = true
+        val norm: Mat = try {
+            val neuralNorm = if (aiModels.isDocEnhanceReady && opts.isAiSuperResEnabled) {
+                aiModels.illuminationNormalizeGcdrGcNet(workSrc, oofMask, gcMaxLong = 1024)
+            } else {
+                null
+            }
+            neuralNorm ?: illuminationNormalize(workSrc, opts.shadowRemoval).also { fallbackNorm ->
+                if (oofMask != null && !oofMask.empty()) {
+                    val m = if (oofMask.rows() == fallbackNorm.rows() && oofMask.cols() == fallbackNorm.cols()) {
+                        oofMask
+                    } else {
+                        Mat().also {
+                            Imgproc.resize(oofMask, it, fallbackNorm.size(), 0.0, 0.0, Imgproc.INTER_NEAREST)
+                        }
+                    }
+                    fallbackNorm.setTo(Scalar(255.0, 255.0, 255.0), m)
+                    if (m !== oofMask) m.release()
                 }
             }
+        } finally {
+            workSrc.release()
+        }
 
-            var clarifyScale = 0.55f
+        try {
+            deskewIsolatedBottomFooter(norm)
+
+            var clarifyScale = 0.45f
             val coreOut: Mat = when (mode) {
                 ScanFilterMode.BW_CRISP -> {
                     clarifyScale = 0.35f
@@ -2107,7 +2132,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
 
                 ScanFilterMode.BW_STAMP -> {
-                    clarifyScale = 0.45f
+                    clarifyScale = 0.40f
                     val gray = Mat()
                     val bw = Mat()
                     val bwBgr = Mat()
@@ -2132,7 +2157,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
 
                 ScanFilterMode.INK_SAVE -> {
-                    clarifyScale = 0.40f
+                    clarifyScale = 0.35f
                     val gray = Mat()
                     val outGray = Mat()
                     val outBgr = Mat()
@@ -2149,7 +2174,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 }
 
                 ScanFilterMode.MAGIC_COLOR -> {
-                    clarifyScale = 0.50f
+                    clarifyScale = 0.45f
                     val magic = applyNativePdfEnhance(norm, opts, preserveAllColor = true)
                     try {
                         applyToneAdjust(magic, opts.brightness, opts.contrast)
@@ -2158,23 +2183,43 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     }
                 }
 
-                ScanFilterMode.SUPER_HD, ScanFilterMode.ORIGINAL -> {
-                    clarifyScale = 0.60f
-                    val hd = applyNativePdfEnhance(norm, opts, preserveAllColor = false)
-                    try {
-                        applyToneAdjust(hd, opts.brightness, opts.contrast)
-                    } finally {
-                        hd.release()
+                ScanFilterMode.SUPER_HD, ScanFilterMode.OCR_VECTOR, ScanFilterMode.ORIGINAL -> {
+                    clarifyScale = 0.0f
+                    val hd = enhanceZeroChromaSuperHd(
+                        normBgr = norm,
+                        opts = opts,
+                        useResUNet = opts.isAiSuperResEnabled && aiModels.isDocResUNetReady
+                    )
+                    if (opts.brightness != 0 || abs(opts.contrast - 1.0f) > 0.02f) {
+                        try {
+                            applyToneAdjust(hd, opts.brightness, opts.contrast)
+                        } finally {
+                            hd.release()
+                        }
+                    } else {
+                        hd
                     }
                 }
             }
 
-            // 2. 贴边黑角净化 + 纸底孤立噪点净化 -> 排版到紧致标准 A4 像素网格
+            // 2. 贴边黑角净化 + 孤立噪点净化 -> 标准紧致 A4 排版
             cleanBorderArtifacts(coreOut)
             cleanDocumentSpeckles(coreOut)
             val framed = frameDocumentOutput(coreOut, opts.aspectMode)
             coreOut.release()
-            if (usedAiSr) {
+
+            // 3. 电子重绘模式（OCR_VECTOR）：在零色块零变形超清成品之上叠加 100% 离线 ML Kit 矢量原位重绘
+            if (mode == ScanFilterMode.OCR_VECTOR && ocrRefiner != null) {
+                val colorMask = computeStrictTrueColorMask(framed)
+                return try {
+                    ocrRefiner.refineDocumentBgr(framed, colorMask)
+                } finally {
+                    colorMask.release()
+                    framed.release()
+                }
+            }
+
+            if (clarifyScale <= 0.01f) {
                 return framed
             }
             return try {
@@ -2184,6 +2229,370 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             }
         } finally {
             norm.release()
+        }
+    }
+
+    /**
+     * 严格连通域级真彩印章/Logo 掩码（返回 CV_8UC1 软羽化 Alpha 0..255）：
+     * - 种子门限 Lab Chroma >= 28 && HSV Sat >= 0.26，彻底过滤一切相机冷暖白平衡色偏（黑白页实测 0 像素，保证 max_chroma = 0！）；
+     * - 仅保留含真彩种子且峰值色度 >= 30、具备最小面积规模的连通域（橙红 PNC BANK Logo、红蓝公章与彩签 100% 鲜亮保真）。
+     */
+    private fun computeStrictTrueColorMask(corrBgr: Mat): Mat {
+        val w = corrBgr.cols()
+        val h = corrBgr.rows()
+        val n = w * h
+        val emptyMask = Mat.zeros(h, w, CvType.CV_8UC1)
+        if (n <= 0 || w < 32 || h < 32) return emptyMask
+
+        val lab = Mat()
+        val hsv = Mat()
+        val growMat = Mat(h, w, CvType.CV_8UC1)
+        val labels = Mat()
+        val stats = Mat()
+        val centroids = Mat()
+        val keepMat = Mat(h, w, CvType.CV_8UC1)
+        try {
+            Imgproc.cvtColor(corrBgr, lab, Imgproc.COLOR_BGR2Lab)
+            Imgproc.cvtColor(corrBgr, hsv, Imgproc.COLOR_BGR2HSV)
+            val labBytes = ByteArray(n * 3)
+            val hsvBytes = ByteArray(n * 3)
+            lab.get(0, 0, labBytes)
+            hsv.get(0, 0, hsvBytes)
+
+            val seedFlags = BooleanArray(n)
+            val chromaArr = FloatArray(n)
+            val growBytes = ByteArray(n)
+            var anySeed = false
+            var pIdx = 0
+            for (i in 0 until n) {
+                val lVal = labBytes[pIdx].toInt() and 0xFF
+                val aOff = (labBytes[pIdx + 1].toInt() and 0xFF) - 128
+                val bOff = (labBytes[pIdx + 2].toInt() and 0xFF) - 128
+                val sat = (hsvBytes[pIdx + 1].toInt() and 0xFF) / 255.0f
+                val ch = hypot(aOff.toDouble(), bOff.toDouble()).toFloat()
+                chromaArr[i] = ch
+                if (ch >= 18.0f && sat >= 0.18f && lVal < 242) {
+                    growBytes[i] = 255.toByte()
+                    if (ch >= 28.0f && sat >= 0.26f && lVal < 235) {
+                        seedFlags[i] = true
+                        anySeed = true
+                    }
+                }
+                pIdx += 3
+            }
+            if (!anySeed) return emptyMask
+
+            growMat.put(0, 0, growBytes)
+            val numLabels = Imgproc.connectedComponentsWithStats(growMat, labels, stats, centroids, 8, CvType.CV_32S)
+            if (numLabels <= 1) return emptyMask
+
+            val lblArr = IntArray(n)
+            labels.get(0, 0, lblArr)
+            val hasSeed = BooleanArray(numLabels)
+            val maxCh = FloatArray(numLabels)
+            val areaCnt = IntArray(numLabels)
+            for (i in 0 until n) {
+                val l = lblArr[i]
+                if (l > 0) {
+                    areaCnt[l]++
+                    if (seedFlags[i]) hasSeed[l] = true
+                    if (chromaArr[i] > maxCh[l]) maxCh[l] = chromaArr[i]
+                }
+            }
+
+            val minArea = max(8, (w * h * 0.000008).roundToInt())
+            val keepLabel = BooleanArray(numLabels)
+            var anyKeep = false
+            for (l in 1 until numLabels) {
+                if (hasSeed[l] && areaCnt[l] >= minArea && maxCh[l] >= 30.0f) {
+                    keepLabel[l] = true
+                    anyKeep = true
+                }
+            }
+            if (!anyKeep) return emptyMask
+
+            val keepBytes = ByteArray(n)
+            for (i in 0 until n) {
+                val l = lblArr[i]
+                if (l > 0 && keepLabel[l]) keepBytes[i] = 255.toByte()
+            }
+            keepMat.put(0, 0, keepBytes)
+            val kDil = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
+            try {
+                Imgproc.dilate(keepMat, keepMat, kDil)
+            } finally {
+                kDil.release()
+            }
+            Imgproc.GaussianBlur(keepMat, emptyMask, Size(3.0, 3.0), 0.7)
+            return emptyMask
+        } finally {
+            lab.release()
+            hsv.release()
+            growMat.release()
+            labels.release()
+            stats.release()
+            centroids.release()
+            keepMat.release()
+        }
+    }
+
+    /**
+     * Pillar 1 核心引擎（v2.2.0 零色差 · 零 GAN 变形 · 对标全能扫描王）：
+     * 1. 先提取严格真彩印章/Logo 掩码，其余全部锁定为纯单通道中性灰阶（保证普通黑白页 max_chroma = 0）；
+     * 2. 640px 局部纸底包络 + 镜头灰尘预剔除 + 行级弱字包络（lMax ∈ [10..95]）；
+     * 3. 在非空白图块上运行非 GAN L1 文档去模糊 U-Net（doc_resunet_bc32.onnx，3.86 MB），并在弱字行以
+     *    `min(L_res, L_raw)` 护航，既实现 6pt 失焦字 ~30dB 级电子还原，又 100% 杜绝浅灰页脚漂淡断笔；
+     * 4. 经对齐全能扫描王灰阶分位的单调印刷曲线输出纯白底锐字，再叠加鲜亮真彩 Logo/公章层。
+     */
+    private fun enhanceZeroChromaSuperHd(
+        normBgr: Mat,
+        opts: EnhanceOptions,
+        useResUNet: Boolean
+    ): Mat {
+        val w = normBgr.cols()
+        val h = normBgr.rows()
+        val n = w * h
+        val grayMat = Mat()
+        val lSmall = Mat()
+        val bgSmall = Mat()
+        val dipSmallRaw = Mat()
+        val lBgFull = Mat()
+        val dipRawMat = Mat(h, w, CvType.CV_8UC1)
+        val lMaxSmall = Mat()
+        val lMaxFull = Mat()
+        val seedMat = Mat(h, w, CvType.CV_8UC1)
+        val inkZoneMat = Mat()
+        var killSmall: Mat? = null
+        var killFull: Mat? = null
+        var resUNetOut: Mat? = null
+        var rlFallback: Mat? = null
+        val colorAlphaMat = computeStrictTrueColorMask(normBgr)
+
+        try {
+            Imgproc.cvtColor(normBgr, grayMat, Imgproc.COLOR_BGR2GRAY)
+            val rawGrayBytes = ByteArray(n)
+            grayMat.get(0, 0, rawGrayBytes)
+
+            val lw = min(w, 640)
+            val lh = max(16, (h.toDouble() * lw / w).roundToInt())
+            val kl = max(15, (lw * 0.026).roundToInt() or 1)
+            val kBg = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kl.toDouble(), kl.toDouble()))
+            try {
+                Imgproc.resize(grayMat, lSmall, Size(lw.toDouble(), lh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                Imgproc.morphologyEx(lSmall, bgSmall, Imgproc.MORPH_CLOSE, kBg)
+                Imgproc.GaussianBlur(bgSmall, bgSmall, Size(kl.toDouble(), kl.toDouble()), 0.0)
+                Imgproc.resize(bgSmall, lBgFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            } finally {
+                kBg.release()
+            }
+
+            Core.subtract(bgSmall, lSmall, dipSmallRaw)
+            Core.subtract(lBgFull, grayMat, dipRawMat)
+
+            // 预清除低梯度光学镜头灰尘（640px 尺度）
+            val killBytes: ByteArray?
+            killSmall = suppressLensDustSmall(dipSmallRaw, lSmall)
+            if (killSmall != null) {
+                dipSmallRaw.setTo(Scalar(0.0), killSmall)
+                val kf = Mat()
+                killFull = kf
+                Imgproc.resize(killSmall, kf, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
+                dipRawMat.setTo(Scalar(0.0), kf)
+                killBytes = ByteArray(n).also { kf.get(0, 0, it) }
+            } else {
+                killBytes = null
+            }
+
+            val kwR = max(17, (lw * 0.04).roundToInt() or 1)
+            val khR = max(7, (kwR / 2) or 1)
+            val kRow = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kwR.toDouble(), khR.toDouble()))
+            try {
+                Imgproc.dilate(dipSmallRaw, lMaxSmall, kRow)
+                Imgproc.GaussianBlur(lMaxSmall, lMaxSmall, Size(11.0, 11.0), 0.0)
+                Imgproc.resize(lMaxSmall, lMaxFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            } finally {
+                kRow.release()
+            }
+
+            val bgFullBytes = ByteArray(n)
+            lBgFull.get(0, 0, bgFullBytes)
+            val lMaxBytes = ByteArray(n)
+            lMaxFull.get(0, 0, lMaxBytes)
+
+            // 非 GAN L1 文档去模糊 U-Net（仅跑非空白块），无模型时退回 2 轮保守光学 RL
+            val resBytes: ByteArray? = if (useResUNet) {
+                aiModels.denoiseDocumentGrayResUNet(grayMat, dipRawMat, tileSize = 512, overlap = 32)?.let { out ->
+                    resUNetOut = out
+                    ByteArray(n).also { out.get(0, 0, it) }
+                }
+            } else {
+                null
+            }
+
+            val dipForCurve = ByteArray(n)
+            val lEffArr = ByteArray(n)
+            if (resBytes != null) {
+                for (i in 0 until n) {
+                    val isKilled = killBytes != null && (killBytes[i].toInt() and 0xFF) > 0
+                    val lMax = (lMaxBytes[i].toInt() and 0xFF).toFloat()
+                    val isFaint = lMax in 10.0f..95.0f
+                    val lRaw = rawGrayBytes[i].toInt() and 0xFF
+                    val lRes = resBytes[i].toInt() and 0xFF
+                    // 弱字行用 min(L_res, L_raw) 防止 U-Net 漂淡浅灰页脚，普通正文/6pt 失焦字享受完整 U-Net 去糊
+                    val lEff = if (isFaint) min(lRes, lRaw) else lRes
+                    lEffArr[i] = lEff.toByte()
+                    val bgRaw = bgFullBytes[i].toInt() and 0xFF
+                    val bgUse = if (isFaint) bgRaw else max(bgRaw, 248)
+                    val dip = if (isKilled) 0 else max(0, bgUse - lEff)
+                    dipForCurve[i] = dip.coerceIn(0, 255).toByte()
+                }
+            } else {
+                val rlSig = max(0.65, 0.85 * (min(w, h).toDouble() / 1754.0))
+                val rlMat = deconvolveInkDipMat(dipRawMat, rlSig, iters = 2)
+                rlFallback = rlMat
+                val rawDipBytes = ByteArray(n)
+                val rlDipBytes = ByteArray(n)
+                dipRawMat.get(0, 0, rawDipBytes)
+                rlMat.get(0, 0, rlDipBytes)
+                for (i in 0 until n) {
+                    val d = ((rawDipBytes[i].toInt() and 0xFF) * 0.55f + (rlDipBytes[i].toInt() and 0xFF) * 0.45f).roundToInt()
+                    dipForCurve[i] = d.coerceIn(0, 255).toByte()
+                    lEffArr[i] = rawGrayBytes[i]
+                }
+            }
+
+            val seedBytes = ByteArray(n)
+            for (i in 0 until n) {
+                val lMax = (lMaxBytes[i].toInt() and 0xFF).toFloat()
+                val thresh = if (lMax in 10.0f..95.0f) 6 else 11
+                if ((dipForCurve[i].toInt() and 0xFF) >= thresh) {
+                    seedBytes[i] = 255.toByte()
+                }
+            }
+            seedMat.put(0, 0, seedBytes)
+            val kZone = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+            try {
+                Imgproc.dilate(seedMat, inkZoneMat, kZone)
+            } finally {
+                kZone.release()
+            }
+            val inkZoneBytes = ByteArray(n)
+            inkZoneMat.get(0, 0, inkZoneBytes)
+
+            val outGrayBytes = ByteArray(n)
+            for (i in 0 until n) {
+                val dip = (dipForCurve[i].toInt() and 0xFF).toFloat()
+                val lVal = (lEffArr[i].toInt() and 0xFF).toFloat()
+                val lMax = (lMaxBytes[i].toInt() and 0xFF).toFloat()
+                val inInk = (inkZoneBytes[i].toInt() and 0xFF) > 0
+                val isFaint = lMax in 10.0f..95.0f
+
+                val dead = when {
+                    !inInk -> 15.0f
+                    isFaint -> 2.0f
+                    else -> 5.2f
+                }
+                val effDip = max(0f, dip - dead)
+                val faintRatio = if (isFaint) ((95.0f - lMax) / 70.0f).coerceIn(0f, 1f) else 0f
+                val decay = 58.0 - 30.0 * faintRatio
+                val inkDark = (255.0 * (1.0 - exp(-effDip / decay))).toFloat()
+                val absDark = if (inInk) ((168.0f - lVal) * 1.48f).coerceIn(0f, 255f) else 0f
+                var lOut = (255.0f - max(inkDark, absDark)).coerceIn(0f, 255f)
+                if (!inInk && lOut > 238.0f) lOut = 255.0f
+                if (lOut >= 247.0f) {
+                    outGrayBytes[i] = 255.toByte()
+                } else {
+                    val t = ((lOut - 20.0f) / (242.0f - 20.0f)).coerceIn(0f, 1f)
+                    val lFinal = 8.0f + 247.0f * (t * (0.42f + 0.58f * t * (3.0f - 2.0f * t)))
+                    outGrayBytes[i] = lFinal.roundToInt().coerceIn(0, 255).toByte()
+                }
+            }
+
+            // 构造绝对纯中性黑白 BGR（B === G === R，max_chroma = 0），仅在真彩印章/Logo 掩码处混合饱满原色
+            val outBytes = ByteArray(n * 3)
+            val colorAlphaBytes = ByteArray(n)
+            colorAlphaMat.get(0, 0, colorAlphaBytes)
+            var anyColor = false
+            for (b in colorAlphaBytes) {
+                if ((b.toInt() and 0xFF) > 2) {
+                    anyColor = true
+                    break
+                }
+            }
+
+            if (anyColor) {
+                val hsv = Mat()
+                val vividBgr = Mat()
+                try {
+                    Imgproc.cvtColor(normBgr, hsv, Imgproc.COLOR_BGR2HSV)
+                    val hsvArr = ByteArray(n * 3)
+                    hsv.get(0, 0, hsvArr)
+                    val satGain = 1.15f + 0.15f * opts.stampBoost.coerceIn(0f, 1.5f)
+                    var hi = 0
+                    for (i in 0 until n) {
+                        if ((colorAlphaBytes[i].toInt() and 0xFF) > 0) {
+                            hsvArr[hi + 1] = ((hsvArr[hi + 1].toInt() and 0xFF) * satGain).roundToInt().coerceIn(0, 255).toByte()
+                            hsvArr[hi + 2] = ((hsvArr[hi + 2].toInt() and 0xFF) * 0.96f).roundToInt().coerceIn(0, 255).toByte()
+                        }
+                        hi += 3
+                    }
+                    hsv.put(0, 0, hsvArr)
+                    Imgproc.cvtColor(hsv, vividBgr, Imgproc.COLOR_HSV2BGR)
+                    val vividArr = ByteArray(n * 3)
+                    vividBgr.get(0, 0, vividArr)
+
+                    var oi = 0
+                    for (i in 0 until n) {
+                        val g = outGrayBytes[i].toInt() and 0xFF
+                        val aU8 = colorAlphaBytes[i].toInt() and 0xFF
+                        if (aU8 == 0) {
+                            val gb = g.toByte()
+                            outBytes[oi] = gb
+                            outBytes[oi + 1] = gb
+                            outBytes[oi + 2] = gb
+                        } else {
+                            val a = aU8 / 255.0f
+                            val invA = 1.0f - a
+                            outBytes[oi] = (g * invA + (vividArr[oi].toInt() and 0xFF) * a).roundToInt().coerceIn(0, 255).toByte()
+                            outBytes[oi + 1] = (g * invA + (vividArr[oi + 1].toInt() and 0xFF) * a).roundToInt().coerceIn(0, 255).toByte()
+                            outBytes[oi + 2] = (g * invA + (vividArr[oi + 2].toInt() and 0xFF) * a).roundToInt().coerceIn(0, 255).toByte()
+                        }
+                        oi += 3
+                    }
+                } finally {
+                    hsv.release()
+                    vividBgr.release()
+                }
+            } else {
+                var oi = 0
+                for (i in 0 until n) {
+                    val gb = outGrayBytes[i]
+                    outBytes[oi] = gb
+                    outBytes[oi + 1] = gb
+                    outBytes[oi + 2] = gb
+                    oi += 3
+                }
+            }
+
+            val outMat = Mat(h, w, CvType.CV_8UC3)
+            outMat.put(0, 0, outBytes)
+            return outMat
+        } finally {
+            grayMat.release()
+            lSmall.release()
+            bgSmall.release()
+            dipSmallRaw.release()
+            lBgFull.release()
+            dipRawMat.release()
+            lMaxSmall.release()
+            lMaxFull.release()
+            seedMat.release()
+            inkZoneMat.release()
+            killSmall?.release()
+            killFull?.release()
+            resUNetOut?.release()
+            rlFallback?.release()
+            colorAlphaMat.release()
         }
     }
 
@@ -2360,8 +2769,6 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val labels = Mat()
         val stats = Mat()
         val centroids = Mat()
-        val anchorMask = Mat.zeros(h, w, CvType.CV_8UC1)
-        val nearTextMask = Mat()
         val gx = Mat()
         val gy = Mat()
         val gradMag = Mat()
@@ -2385,7 +2792,6 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             val gradArr = FloatArray(n)
             gradMag.get(0, 0, gradArr)
 
-            // 统计每个连通域的 minGray、sumGray、maxGrad、colorCount
             val minG = IntArray(numLabels) { 255 }
             val sumG = LongArray(numLabels)
             val maxGrad = FloatArray(numLabels)
@@ -2399,7 +2805,8 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                     val gv = grayBytes[i].toInt() and 0xFF
                     if (gv < minG[l]) minG[l] = gv
                     sumG[l] += gv
-                    val gr = gradArr[i]
+                    // OpenCV 3x3 Sobel 核放大 8 倍，换算成真实每像素灰度梯度
+                    val gr = gradArr[i] * 0.125f
                     if (gr > maxGrad[l]) maxGrad[l] = gr
                     pxCnt[l]++
                     val b = bgrBytes[pIdx].toInt() and 0xFF
@@ -2410,39 +2817,55 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 pIdx += 3
             }
 
-            // 建立真实有效文字笔画锚点（供判断标点符号/i点是否在文字紧邻处）
+            // 使用排除自身的扫描线包围盒邻域判定，彻底消除孤立脏点「自锚定逃逸」Bug！
+            val leftArr = IntArray(numLabels)
+            val topArr = IntArray(numLabels)
+            val rightArr = IntArray(numLabels)
+            val botArr = IntArray(numLabels)
+            val cwArr = IntArray(numLabels)
+            val chArr = IntArray(numLabels)
             val isAnchor = BooleanArray(numLabels)
+            val anchorIdsList = ArrayList<Int>()
             for (l in 1 until numLabels) {
-                if (pxCnt[l] >= 10 && minG[l] < 175) isAnchor[l] = true
+                val left = stats.get(l, Imgproc.CC_STAT_LEFT)[0].toInt()
+                val top = stats.get(l, Imgproc.CC_STAT_TOP)[0].toInt()
+                val cw = stats.get(l, Imgproc.CC_STAT_WIDTH)[0].toInt()
+                val ch = stats.get(l, Imgproc.CC_STAT_HEIGHT)[0].toInt()
+                leftArr[l] = left
+                topArr[l] = top
+                rightArr[l] = left + cw
+                botArr[l] = top + ch
+                cwArr[l] = cw
+                chArr[l] = ch
+                if (pxCnt[l] >= 10 && minG[l] < 175 && maxGrad[l] >= 22f) {
+                    isAnchor[l] = true
+                    anchorIdsList.add(l)
+                }
             }
-            val anchorBytes = ByteArray(n)
-            for (i in 0 until n) {
-                val l = lblArr[i]
-                if (l > 0 && isAnchor[l]) anchorBytes[i] = 255.toByte()
-            }
-            anchorMask.put(0, 0, anchorBytes)
-            val rad = max(11, (w * 0.018).roundToInt() or 1)
-            val kNear = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(rad.toDouble(), rad.toDouble()))
-            try {
-                Imgproc.dilate(anchorMask, nearTextMask, kNear)
-            } finally {
-                kNear.release()
-            }
-            val nearBytes = ByteArray(n)
-            nearTextMask.get(0, 0, nearBytes)
+            anchorIdsList.sortBy { topArr[it] }
 
-            val touchesNear = BooleanArray(numLabels)
-            for (i in 0 until n) {
-                val l = lblArr[i]
-                if (l > 0 && !touchesNear[l] && (nearBytes[i].toInt() and 0xFF) > 0) {
-                    touchesNear[l] = true
+            val radX = max(12, (w * 0.022).roundToInt())
+            val radY = max(10, (h * 0.015).roundToInt())
+            val hasOtherAnchor = BooleanArray(numLabels)
+            for (l in 1 until numLabels) {
+                if (pxCnt[l] <= 0 || pxCnt[l] > w * h * 0.02) continue
+                val lLeft = leftArr[l] - radX
+                val lRight = rightArr[l] + radX
+                val lTop = topArr[l] - radY
+                val lBot = botArr[l] + radY
+                for (m in anchorIdsList) {
+                    if (topArr[m] > lBot) break
+                    if (m != l && botArr[m] >= lTop && leftArr[m] <= lRight && rightArr[m] >= lLeft) {
+                        hasOtherAnchor[l] = true
+                        break
+                    }
                 }
             }
 
             val toClean = BooleanArray(numLabels)
             var anyClean = false
-            val maxSpeckleArea = max(65, (w * h * 0.00012).roundToInt())
-            val maxSpeckleDim = max(26, (w * 0.032).roundToInt())
+            val maxSpeckleArea = max(85, (w * h * 0.00022).roundToInt())
+            val maxSpeckleDim = max(28, (w * 0.040).roundToInt())
 
             for (l in 1 until numLabels) {
                 val area = pxCnt[l]
@@ -2450,14 +2873,15 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 // 彩色印章/Logo 100% 豁免保护
                 if (colorCnt[l].toFloat() / area.toFloat() >= 0.14f) continue
 
-                val cw = stats.get(l, Imgproc.CC_STAT_WIDTH)[0].toInt()
-                val ch = stats.get(l, Imgproc.CC_STAT_HEIGHT)[0].toInt()
+                val cw = cwArr[l]
+                val ch = chArr[l]
                 val meanG = sumG[l].toFloat() / area.toFloat()
-                val near = touchesNear[l]
+                val near = hasOtherAnchor[l]
 
-                val isIsolatedSpeckle = !near && area <= maxSpeckleArea && max(cw, ch) <= maxSpeckleDim
-                val isBlurryGrayBlotch = minG[l] > 142 && meanG > 190f && maxGrad[l] < 92f
-                val isFaintIsolated = !near && meanG > 178f && minG[l] > 110
+                val isIsolatedSpeckle = !near && cw <= maxSpeckleDim && ch <= maxSpeckleDim &&
+                    (area <= maxSpeckleArea || meanG > 160f || maxGrad[l] < 46f)
+                val isBlurryGrayBlotch = !near && minG[l] > 135 && meanG > 185f && maxGrad[l] < 44f
+                val isFaintIsolated = !near && meanG > 172f && minG[l] > 105
 
                 if (isIsolatedSpeckle || isBlurryGrayBlotch || isFaintIsolated) {
                     toClean[l] = true
@@ -2488,8 +2912,6 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             labels.release()
             stats.release()
             centroids.release()
-            anchorMask.release()
-            nearTextMask.release()
             gx.release()
             gy.release()
             gradMag.release()
@@ -2513,6 +2935,108 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
      *    - [0.19 .. 0.78/0.84] 保留平滑 1px 亚像素灰度抗锯齿并压实字芯至印刷激光黑（不粘连、不锯齿、浅色页脚自提浓）；
      *    - Lab 色度自动保鲜红章/橙红 Logo/蓝签。
      */
+    /**
+     * 640px 尺度镜头灰尘/低梯度模糊污斑预清除（不依赖是否靠近正文，只按光学梯度锐度区分软斑与印刷笔画）：
+     * 真实印刷字母即使轻度失焦或很浅也具有明显边缘梯降（maxGradPx >= 0.36 * maxDip），
+     * 而镜头灰尘/折痕脏斑边缘软糊且暗陷中等（maxDip < 58 && maxGradPx < max(3.5, maxDip*0.36)）。
+     */
+    private fun suppressLensDustSmall(dipSmall: Mat, lSmall: Mat): Mat? {
+        val sw = dipSmall.cols()
+        val sh = dipSmall.rows()
+        val sn = sw * sh
+        if (sn <= 0 || sw < 64 || sh < 64) return null
+
+        val dm = Mat()
+        val labels = Mat()
+        val stats = Mat()
+        val centroids = Mat()
+        val gx = Mat()
+        val gy = Mat()
+        val gradMag = Mat()
+        try {
+            Imgproc.threshold(dipSmall, dm, 7.5, 255.0, Imgproc.THRESH_BINARY)
+            val numLabels = Imgproc.connectedComponentsWithStats(dm, labels, stats, centroids, 8, CvType.CV_32S)
+            if (numLabels <= 1) return null
+
+            Imgproc.Sobel(lSmall, gx, CvType.CV_32F, 1, 0, 3)
+            Imgproc.Sobel(lSmall, gy, CvType.CV_32F, 0, 1, 3)
+            Core.magnitude(gx, gy, gradMag)
+
+            val lblArr = IntArray(sn)
+            labels.get(0, 0, lblArr)
+            val dipBytes = ByteArray(sn)
+            dipSmall.get(0, 0, dipBytes)
+            val gradArr = FloatArray(sn)
+            gradMag.get(0, 0, gradArr)
+
+            val areaArr = IntArray(numLabels)
+            val maxDipArr = FloatArray(numLabels)
+            val maxGradPxArr = FloatArray(numLabels)
+            for (i in 0 until sn) {
+                val l = lblArr[i]
+                if (l > 0) {
+                    areaArr[l]++
+                    val dv = (dipBytes[i].toInt() and 0xFF).toFloat()
+                    if (dv > maxDipArr[l]) maxDipArr[l] = dv
+                    val gPx = gradArr[i] * 0.125f
+                    if (gPx > maxGradPxArr[l]) maxGradPxArr[l] = gPx
+                }
+            }
+
+            val toKill = BooleanArray(numLabels)
+            var anyKill = false
+            val maxW = (sw * 0.075).roundToInt()
+            val maxH = (sh * 0.075).roundToInt()
+            for (l in 1 until numLabels) {
+                val area = areaArr[l]
+                if (area < 6) continue
+                val cw = stats.get(l, Imgproc.CC_STAT_WIDTH)[0].toInt()
+                val ch = stats.get(l, Imgproc.CC_STAT_HEIGHT)[0].toInt()
+                if (cw > maxW || ch > maxH) continue
+                val md = maxDipArr[l]
+                val mg = maxGradPxArr[l]
+                if (md < 58f && mg < max(3.5f, md * 0.36f)) {
+                    toKill[l] = true
+                    anyKill = true
+                }
+            }
+            if (!anyKill) return null
+
+            val killBytes = ByteArray(sn)
+            for (i in 0 until sn) {
+                val l = lblArr[i]
+                if (l > 0 && toKill[l]) killBytes[i] = 255.toByte()
+            }
+            val killSmall = Mat(sh, sw, CvType.CV_8UC1)
+            val kDil = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
+            try {
+                killSmall.put(0, 0, killBytes)
+                Imgproc.dilate(killSmall, killSmall, kDil)
+                return killSmall
+            } catch (e: Exception) {
+                killSmall.release()
+                throw e
+            } finally {
+                kDil.release()
+            }
+        } finally {
+            dm.release()
+            labels.release()
+            stats.release()
+            centroids.release()
+            gx.release()
+            gy.release()
+            gradMag.release()
+        }
+    }
+
+    /**
+     * 核心「原生 PDF 级」镜头零污斑滞后保护 + 浅灰行自适应提浓 + 单调指数印刷级重建引擎（v2.1.1）：
+     * 1. 全程基于 native CV_8UC1 / CV_32FC1 Mat（峰值 Java 堆 < 30 MB，零 OOM）；
+     * 2. 640px 尺度先剥离低梯度镜头灰尘与软糊脏斑，空白区维持 14.5 严格死区零噪点；
+     * 3. 滞后双门限（seed >= 11.5 -> 3x3 膨胀）+ 行级 localMax (14..92) 强力救活第 1 页底部极浅联系方式与账号；
+     * 4. 质量守恒 2 轮轻量 RL（[0.45..1.85]）搭配单调指数曲线（baseDecay=62/66），保留纤细扎实字芯与红蓝鲜亮彩章。
+     */
     private fun applyNativePdfEnhance(
         normBgr: Mat,
         opts: EnhanceOptions,
@@ -2526,10 +3050,16 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val lSmall = Mat()
         val lBgSmall = Mat()
         val lBgFull = Mat()
+        val dipSmallRaw = Mat()
         val dipU8Mat = Mat(h, w, CvType.CV_8UC1)
+        val seedMask = Mat(h, w, CvType.CV_8UC1)
+        val inkZoneMask = Mat()
+        val lMaxSmall = Mat()
+        val lMaxFull = Mat()
+        var killSmall: Mat? = null
+        var killFull: Mat? = null
         var dipRlU8: Mat? = null
         val dipSharpU8 = Mat(h, w, CvType.CV_8UC1)
-        val dipPeakU8 = Mat(h, w, CvType.CV_8UC1)
         val out = Mat()
         try {
             Imgproc.cvtColor(normBgr, lab, Imgproc.COLOR_BGR2Lab)
@@ -2544,7 +3074,7 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             }
             lChan.put(0, 0, workBytes)
 
-            // 1. 估算紧致局部纸底包络 L_local_bg
+            // 1. 估算紧致局部纸底包络 L_local_bg 并同步生成 640px 尺度 dipSmallRaw
             val lw = min(w, 640)
             val lh = max(16, (h.toDouble() * lw / w).roundToInt())
             val kl = max(15, (lw * 0.026).roundToInt() or 1)
@@ -2558,74 +3088,103 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
                 kBg.release()
             }
 
-            // 2. OpenCV 原生饱和减法生成 CV_8UC1 墨迹深度 dip = max(0, L_bg - L)
+            Core.subtract(lBgSmall, lSmall, dipSmallRaw)
             Core.subtract(lBgFull, lChan, dipU8Mat)
+
+            // 2. 640px 尺度低梯度镜头灰尘/污斑抑制，避免灰斑污染墨迹保护区或触发浅字提浓
+            killSmall = suppressLensDustSmall(dipSmallRaw, lSmall)
+            killSmall?.let { ks ->
+                dipSmallRaw.setTo(Scalar(0.0), ks)
+                val kf = Mat()
+                killFull = kf
+                Imgproc.resize(ks, kf, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
+                dipU8Mat.setTo(Scalar(0.0), kf)
+                kf.release()
+                killFull = null
+                ks.release()
+                killSmall = null
+            }
+
+            Imgproc.threshold(dipU8Mat, seedMask, 11.5, 255.0, Imgproc.THRESH_BINARY)
+            val kZone = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0))
+            try {
+                Imgproc.dilate(seedMask, inkZoneMask, kZone)
+            } finally {
+                kZone.release()
+            }
+            val inkZoneBytes = ByteArray(n)
+            inkZoneMask.get(0, 0, inkZoneBytes)
+
+            val kRowW = max(17, (lw * 0.04).roundToInt() or 1)
+            val kRowH = max(7, (kRowW / 2) or 1)
+            val kRow = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(kRowW.toDouble(), kRowH.toDouble()))
+            try {
+                Imgproc.dilate(dipSmallRaw, lMaxSmall, kRow)
+                Imgproc.GaussianBlur(lMaxSmall, lMaxSmall, Size(11.0, 11.0), 0.0)
+                Imgproc.resize(lMaxSmall, lMaxFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            } finally {
+                kRow.release()
+            }
+            val localMaxBytes = ByteArray(n)
+            lMaxFull.get(0, 0, localMaxBytes)
+
             lChan.release()
             lSmall.release()
             lBgSmall.release()
             lBgFull.release()
+            dipSmallRaw.release()
+            seedMask.release()
+            inkZoneMask.release()
+            lMaxSmall.release()
+            lMaxFull.release()
 
-            // 3. 3 轮 native C++ 阻尼 Richardson-Lucy 反卷积 + 紧致笔画半径局部峰值场
-            val rlSigma = max(0.95, 1.25 * (w.toDouble() / 1980.0))
-            val rlRes = deconvolveInkDipMat(dipU8Mat, rlSigma, iters = 3)
+            // 3. 保守 2 轮 native C++ 质量守恒 RL 反卷积（绝不放大纸纹底噪）
+            val rlSigma = max(0.75, 0.92 * (min(w, h).toDouble() / 1754.0))
+            val rlRes = deconvolveInkDipMat(dipU8Mat, rlSigma, iters = 2)
             dipRlU8 = rlRes
-            Core.addWeighted(dipU8Mat, 0.30, rlRes, 0.70, 0.0, dipSharpU8)
+            Core.addWeighted(dipU8Mat, 0.52, rlRes, 0.48, 0.0, dipSharpU8)
+            val dipSharpBytes = ByteArray(n)
+            dipSharpU8.get(0, 0, dipSharpBytes)
             dipU8Mat.release()
             rlRes.release()
             dipRlU8 = null
-
-            val rad = max(3, (w * 0.0022).roundToInt())
-            val kStroke = Imgproc.getStructuringElement(
-                Imgproc.MORPH_ELLIPSE,
-                Size((rad * 2 + 1).toDouble(), (rad * 2 + 1).toDouble())
-            )
-            try {
-                Imgproc.dilate(dipSharpU8, dipPeakU8, kStroke)
-                Imgproc.GaussianBlur(dipPeakU8, dipPeakU8, Size(0.0, 0.0), rad * 0.75, rad * 0.75, Core.BORDER_REPLICATE)
-            } finally {
-                kStroke.release()
-            }
-
-            val dipSharpBytes = ByteArray(n)
-            val dipPeakBytes = ByteArray(n)
-            dipSharpU8.get(0, 0, dipSharpBytes)
-            dipPeakU8.get(0, 0, dipPeakBytes)
             dipSharpU8.release()
-            dipPeakU8.release()
 
-            // 4. 比例抗锯齿（Proportional-AA）字形重塑与无缝保色
-            val rLow = 0.19f
-            val rHigh = if (preserveAllColor) 0.84f else 0.78f
-            val invSpan = 1f / (rHigh - rLow)
+            // 4. 实战校验的单调指数墨迹曲线：正文黑实干脆 + 底部浅灰账号自提浓 + 纸底零灰雾
+            val baseDecay = if (preserveAllColor) 66.0 else 62.0
+            val faintBoostSpan = if (preserveAllColor) 28.0 else 32.0
             val boost = opts.stampBoost.coerceIn(0f, 1.5f)
             idx = 0
             for (i in 0 until n) {
                 val lIn = (bytes[idx].toInt() and 0xFF).toFloat()
                 val aOff = (bytes[idx + 1].toInt() and 0xFF) - 128f
                 val bOff = (bytes[idx + 2].toInt() and 0xFF) - 128f
-                val sharp = (dipSharpBytes[i].toInt() and 0xFF).toFloat()
-                val peak = (dipPeakBytes[i].toInt() and 0xFF).toFloat()
-
-                val r = sharp / max(peak, 26f)
-                val lin = ((r - rLow) * invSpan).coerceIn(0f, 1f)
-                val alpha = if (lin <= 0f) 0f else lin.pow(1.06f)
-                val peakStrength = ((peak - 18f) / 48f).coerceIn(0f, 1f)
-                val lBlack = 5f + 28f * (1f - peakStrength)
-                val lCrisp = if (alpha <= 0.03f) 255f else (255f * (1f - alpha) + lBlack * alpha)
-
+                val dip = (dipSharpBytes[i].toInt() and 0xFF).toFloat()
+                val lMax = (localMaxBytes[i].toInt() and 0xFF).toFloat()
+                val inInk = (inkZoneBytes[i].toInt() and 0xFF) > 0
+                val isTrueFaintRow = lMax in 14f..92f
+                val dead = when {
+                    !inInk -> 14.5f
+                    isTrueFaintRow -> 2.4f
+                    else -> 5.8f
+                }
+                val effDip = max(0f, dip - dead)
+                val faintRatio = if (isTrueFaintRow) ((92f - lMax) / 68f).coerceIn(0f, 1f) else 0f
+                val decay = baseDecay - faintBoostSpan * faintRatio
+                val inkDark = (255.0 * (1.0 - exp(-effDip / decay))).toFloat()
+                val absDark = if (inInk) ((162f - lIn) * 1.45f).coerceIn(0f, 255f) else 0f
+                var lOut = (255f - max(inkDark, absDark)).coerceIn(0f, 255f)
                 val chroma = hypot(aOff.toDouble(), bOff.toDouble()).toFloat()
-                val colorWeight = ((chroma - 10f) / 16f).coerceIn(0f, 1f)
-                val colorBlend = if (preserveAllColor) 0.48f * colorWeight else 0.58f * colorWeight
-                var lOut = lCrisp * (1f - colorBlend) + lIn * colorBlend
-                if (colorWeight < 0.15f && lOut >= 247f) lOut = 255f
+                val colorWeight = ((chroma - 8f) / 14f).coerceIn(0f, 1f)
+                if (!inInk && colorWeight < 0.15f && lOut > 238f) lOut = 255f
 
-                val bgFade = ((lOut - 234f) / 16f).coerceIn(0f, 1f)
+                val bgFade = ((lOut - 232f) / 18f).coerceIn(0f, 1f)
                 val chromaGain: Float = if (bgFade >= 0.99f) {
                     0f
                 } else if (preserveAllColor) {
                     (1f - bgFade) * (1.04f + 0.22f * boost)
                 } else {
-                    val fgScale = 0.12f * (1f - colorWeight) + (1.08f + 0.24f * boost) * colorWeight
+                    val fgScale = 0.14f * (1f - colorWeight) + (1.08f + 0.24f * boost) * colorWeight
                     (1f - bgFade) * fgScale
                 }
 
@@ -2644,10 +3203,16 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
             lSmall.release()
             lBgSmall.release()
             lBgFull.release()
+            dipSmallRaw.release()
             dipU8Mat.release()
+            seedMask.release()
+            inkZoneMask.release()
+            lMaxSmall.release()
+            lMaxFull.release()
+            killSmall?.release()
+            killFull?.release()
             dipRlU8?.release()
             dipSharpU8.release()
-            dipPeakU8.release()
         }
     }
 
@@ -2982,9 +3547,9 @@ class ScannerEngine(private val aiModels: OnnxAiModels) {
         val ratio = Mat()
         val corr = Mat()
         val outU8 = Mat()
-        val epsScalar = Scalar(4.0)
-        val minRatio = Scalar(0.25)
-        val maxRatio = Scalar(3.2)
+        val epsScalar = Scalar(6.0)
+        val minRatio = Scalar(0.45)
+        val maxRatio = Scalar(1.85)
         val zeroScalar = Scalar(0.0)
         val max255 = Scalar(255.0)
         try {

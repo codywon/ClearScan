@@ -288,7 +288,7 @@ fun DocumentDetailScreen(
                                         onUpdateOptions(
                                             currentPage.id,
                                             currentPage.options.copy(aiSuperRes = nextSr),
-                                            if (nextSr) "AI 神经超清重建字迹中…" else "关闭 AI 神经超清…"
+                                            if (nextSr) "AI 零色块保真复原中…" else "切换至经典光学增强…"
                                         )
                                     }
                             ) {
@@ -1017,6 +1017,7 @@ private fun FilterModeChip(
 ) {
     val swatchColors = when (mode) {
         ScanFilterMode.SUPER_HD -> listOf(Color(0xFF0F172A), Color.White, Color(0xFFEF4444))
+        ScanFilterMode.OCR_VECTOR -> listOf(Color(0xFF059669), Color.White, Color(0xFF0F172A))
         ScanFilterMode.BW_STAMP -> listOf(Color.Black, Color(0xFFF8FAFC), Color(0xFFDC2626))
         ScanFilterMode.MAGIC_COLOR -> listOf(Color(0xFF0284C7), Color(0xFF10B981), Color(0xFFF59E0B))
         ScanFilterMode.BW_CRISP -> listOf(Color.Black, Color.White)
@@ -1159,8 +1160,8 @@ private fun FineTuneSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text("AI 神经超清修复 (2× Text-SR)", fontWeight = FontWeight.SemiBold)
-                    Text("离线神经网络重建模糊/失焦细小文字为激光印刷体", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("AI 零变形文档复原 (GC-Net + ResUNet)", fontWeight = FontWeight.SemiBold)
+                    Text("离线神经光照去影 + 非 GAN 文档去模糊，纯黑白零色块保真", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Switch(checked = aiSuperRes, onCheckedChange = { aiSuperRes = it })
             }

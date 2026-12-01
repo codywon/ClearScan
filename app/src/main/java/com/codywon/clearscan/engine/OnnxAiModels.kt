@@ -23,10 +23,13 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 data class UvDocAnalysisResult(
     val dewarpedBgr: Mat?,
@@ -50,17 +53,20 @@ class OnnxAiModels(private val context: Context) {
         private const val TAG = "OnnxAiModels"
         private const val ASSET_DOCALIGNER = "models/lcnet100_h_e_bifpn_256_fp32.onnx"
         private const val ASSET_UVDOC = "models/uvdoc.onnx"
-        private const val ASSET_TEXT_SR = "models/text_sr_2x.onnx"
+        private const val ASSET_GCDR_GCNET = "models/gcdrnet_gcnet.onnx"
+        private const val ASSET_DOC_RESUNET = "models/doc_resunet_bc32.onnx"
     }
 
     private val lock = Any()
     private var env: OrtEnvironment? = null
     private var docAlignerSession: OrtSession? = null
     private var uvDocSession: OrtSession? = null
-    private var textSrSession: OrtSession? = null
+    private var gcNetSession: OrtSession? = null
+    private var docResUNetSession: OrtSession? = null
     private var docAlignerTried = false
     private var uvDocTried = false
-    private var textSrTried = false
+    private var gcNetTried = false
+    private var docResUNetTried = false
 
     val isDocAlignerReady: Boolean
         get() = assetExists(ASSET_DOCALIGNER)
@@ -68,8 +74,14 @@ class OnnxAiModels(private val context: Context) {
     val isUvDocReady: Boolean
         get() = assetExists(ASSET_UVDOC)
 
+    val isDocEnhanceReady: Boolean
+        get() = assetExists(ASSET_GCDR_GCNET)
+
+    val isDocResUNetReady: Boolean
+        get() = assetExists(ASSET_DOC_RESUNET)
+
     val isTextSrReady: Boolean
-        get() = assetExists(ASSET_TEXT_SR)
+        get() = isDocEnhanceReady || isDocResUNetReady
 
     private fun assetExists(assetPath: String): Boolean {
         return try {
@@ -106,64 +118,48 @@ class OnnxAiModels(private val context: Context) {
         return OrtEnvironment.getEnvironment().also { env = it }
     }
 
-    private fun ensureDocAligner(): OrtSession? = synchronized(lock) {
-        if (docAlignerSession != null) return docAlignerSession
-        if (docAlignerTried) return null
-        docAlignerTried = true
-        val file = copyAssetToCache(ASSET_DOCALIGNER) ?: return null
+    private fun createSessionFromAsset(assetPath: String, label: String): OrtSession? {
+        val file = copyAssetToCache(assetPath) ?: return null
         return try {
             val opts = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(4)
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             }
             ensureEnv().createSession(file.absolutePath, opts).also {
-                docAlignerSession = it
-                Log.i(TAG, "DocAligner ONNX session initialized")
+                Log.i(TAG, "$label ONNX session initialized")
             }
         } catch (e: Exception) {
-            Log.w(TAG, "DocAligner ONNX init failed, fallback to OpenCV", e)
+            Log.w(TAG, "$label ONNX init failed", e)
             null
         }
+    }
+
+    private fun ensureDocAligner(): OrtSession? = synchronized(lock) {
+        docAlignerSession?.let { return it }
+        if (docAlignerTried) return null
+        docAlignerTried = true
+        return createSessionFromAsset(ASSET_DOCALIGNER, "DocAligner").also { docAlignerSession = it }
     }
 
     private fun ensureUvDoc(): OrtSession? = synchronized(lock) {
-        if (uvDocSession != null) return uvDocSession
+        uvDocSession?.let { return it }
         if (uvDocTried) return null
         uvDocTried = true
-        val file = copyAssetToCache(ASSET_UVDOC) ?: return null
-        return try {
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(4)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            }
-            ensureEnv().createSession(file.absolutePath, opts).also {
-                uvDocSession = it
-                Log.i(TAG, "UVDoc ONNX session initialized")
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "UVDoc ONNX init failed, fallback to geometric dewarp", e)
-            null
-        }
+        return createSessionFromAsset(ASSET_UVDOC, "UVDoc").also { uvDocSession = it }
     }
 
-    private fun ensureTextSr(): OrtSession? = synchronized(lock) {
-        if (textSrSession != null) return textSrSession
-        if (textSrTried) return null
-        textSrTried = true
-        val file = copyAssetToCache(ASSET_TEXT_SR) ?: return null
-        return try {
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(4)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            }
-            ensureEnv().createSession(file.absolutePath, opts).also {
-                textSrSession = it
-                Log.i(TAG, "2xNomosUni Text-SR ONNX session initialized")
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Text-SR ONNX init failed", e)
-            null
-        }
+    private fun ensureGcNet(): OrtSession? = synchronized(lock) {
+        gcNetSession?.let { return it }
+        if (gcNetTried) return null
+        gcNetTried = true
+        return createSessionFromAsset(ASSET_GCDR_GCNET, "GCDRNet GC-Net").also { gcNetSession = it }
+    }
+
+    private fun ensureDocResUNet(): OrtSession? = synchronized(lock) {
+        docResUNetSession?.let { return it }
+        if (docResUNetTried) return null
+        docResUNetTried = true
+        return createSessionFromAsset(ASSET_DOC_RESUNET, "DocResUNet-bc32").also { docResUNetSession = it }
     }
 
     /**
@@ -476,9 +472,9 @@ class OnnxAiModels(private val context: Context) {
                         )
                     }
 
-                    // 3. 稳定内区步长底边外推 + 上限 2800px 的精确 align_corners 双线性插值（防底边页脚裁切与竖条纹）
-                    val startR = min(34, max(0, gridH - 3))
-                    val endR = min(gridH - 2, max(startR, 39))
+                    // 3. 稳定内区步长顶/底 4 行防纵向拉伸钳制 + 底边外推 + 自然纸张宽高比映射（彻底消除底边 Member FDIC 纵向拉长）
+                    val startR = min(10, max(0, gridH - 4))
+                    val endR = min(gridH - 3, max(startR, 35))
                     val sampleRows = endR - startR + 1
                     val stepX = FloatArray(gridW)
                     val stepY = FloatArray(gridW)
@@ -497,6 +493,27 @@ class OnnxAiModels(private val context: Context) {
                         tmpDy.sort()
                         stepX[c] = tmpDx[sampleRows / 2]
                         stepY[c] = tmpDy[sampleRows / 2]
+                    }
+
+                    // 钳制底端 4 行与顶端 4 行纵向网格步长至 [0.88, 1.12] * stepY，杜绝页眉页脚字符纵向拉伸变形
+                    for (c in 0 until gridW) {
+                        val sy = stepY[c]
+                        if (sy > 1e-4f) {
+                            val loDy = 0.88f * sy
+                            val hiDy = 1.12f * sy
+                            val botStart = max(0, gridH - 5)
+                            for (r in botStart until gridH - 1) {
+                                val cur = normY[r * gridW + c]
+                                val next = normY[(r + 1) * gridW + c]
+                                normY[(r + 1) * gridW + c] = cur + (next - cur).coerceIn(loDy, hiDy)
+                            }
+                            val topEnd = min(3, gridH - 2)
+                            for (r in topEnd downTo 0) {
+                                val next = normY[(r + 1) * gridW + c]
+                                val cur = normY[r * gridW + c]
+                                normY[r * gridW + c] = next - (next - cur).coerceIn(loDy, hiDy)
+                            }
+                        }
                     }
 
                     var maxBotY = -1f
@@ -525,11 +542,14 @@ class OnnxAiModels(private val context: Context) {
 
                     val srcW = paddedInput.cols().toFloat()
                     val srcH = paddedInput.rows().toFloat()
-                    val rawOutW = bgrMat.cols().toDouble()
-                    val rawOutH = bgrMat.rows().toDouble() * (extGridH.toDouble() / gridH.toDouble())
-                    val outScale = min(1.0, 2800.0 / max(rawOutW, rawOutH))
-                    val outW = max(64, (rawOutW * outScale).toInt())
-                    val outH = max(64, (rawOutH * outScale).toInt())
+                    val spansX = FloatArray(gridH) { r -> normX[r * gridW + (gridW - 1)] - normX[r * gridW] }.apply { sort() }
+                    val spansY = FloatArray(gridW) { c -> extY[(extGridH - 1) * gridW + c] - extY[c] }.apply { sort() }
+                    val physW = max(1f, spansX[gridH / 2] * 0.5f * srcW)
+                    val physH = max(1f, spansY[gridW / 2] * 0.5f * srcH)
+                    val physAspect = (physW / physH).toDouble().coerceIn(0.55, 1.80)
+                    val rawOutH = min(2800.0, max(bgrMat.rows().toDouble(), bgrMat.rows().toDouble() * (extGridH.toDouble() / gridH.toDouble())))
+                    val outH = max(64, rawOutH.roundToInt())
+                    val outW = max(64, (outH * physAspect).roundToInt())
 
                     val mapX = Mat(outH, outW, CvType.CV_32FC1)
                     val mapY = Mat(outH, outW, CvType.CV_32FC1)
@@ -822,167 +842,316 @@ class OnnxAiModels(private val context: Context) {
     }
 
     /**
-     * 全离线 2× 神经文字去模糊与超分重建（2xNomosUni_compact_otf_medium.onnx，2.41 MB）：
-     * - v2.0.1 取消过度降采样：输入保持 targetWorkLong = 1760px（6pt 极小字保留完整字形像素，不再压成 5px 糊块），
-     *   2× 神经超分至 3520px 后经 INTER_AREA 超采样回落到 targetOutLong = 2600px，边缘极度纤细锐利；
-     * - 采用 320×320 + 16px 重叠边界分块推理，自动跳过纯白留白图块，单块峰值内存 < 26 MB（零 OOM）。
+     * 全离线神经光照场除法归一化（GCDRNet GC-Net，Weight-Only FP16 仅 3.03 MB）：
+     * - 仅估算平滑三维光照与折痕阴影场 `shade` 并做纯光学反射率除法 `clamp(bgr / max(shade, 1e-4), 0, 1)`；
+     * - 严格保持 BGR [0..1] 通道契约与顶/左 32 倍数复制填充，零字形变形、零色块、零吞字；
+     * - 整页只需 1 次 `<= 1024px` 推理（~60ms，Java 堆峰值 < 12 MB），出界掩码在除法后置纯白。
      */
-    fun enhanceTextSuperRes2x(
+    fun illuminationNormalizeGcdrGcNet(
         bgrMat: Mat,
-        targetWorkLong: Int = 2240,
-        targetOutLong: Int = 2800,
-        tileSize: Int = 320,
-        pad: Int = 16
+        oofMask: Mat? = null,
+        gcMaxLong: Int = 1024
     ): Mat? {
-        val session = ensureTextSr() ?: return null
-        val srcW = bgrMat.cols()
-        val srcH = bgrMat.rows()
-        if (srcW < 64 || srcH < 64) return null
+        val gcSession = ensureGcNet() ?: return null
+        val w = bgrMat.cols()
+        val h = bgrMat.rows()
+        if (w < 64 || h < 64) return null
 
-        val longSide = max(srcW, srcH)
-        val workMat = Mat()
-        if (longSide > targetWorkLong) {
-            val s = targetWorkLong.toDouble() / longSide.toDouble()
-            val ww = max(64, (srcW * s).toInt())
-            val wh = max(64, (srcH * s).toInt())
-            Imgproc.resize(bgrMat, workMat, Size(ww.toDouble(), wh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-        } else {
-            bgrMat.copyTo(workMat)
-        }
-
-        val w = workMat.cols()
-        val h = workMat.rows()
-        val scale = 2
-        val outMat = Mat(h * scale, w * scale, CvType.CV_8UC3, Scalar(255.0, 255.0, 255.0))
         val ortEnv = ensureEnv()
-        val inputName = session.inputNames.first()
+        val gcBgrU8 = Mat()
+        val gcPadU8 = Mat()
+        val shadeSmallF32 = Mat()
+        val shadeFullF32 = Mat()
+        val workF32 = Mat()
+        val corrF32 = Mat()
+        var oofResized: Mat? = null
 
         try {
-            var y0 = 0
-            while (y0 < h) {
-                val y1 = min(h, y0 + tileSize)
-                var x0 = 0
-                while (x0 < w) {
-                    val x1 = min(w, x0 + tileSize)
-                    val tileView = workMat.submat(y0, y1, x0, x1)
-                    val isBlank = isTilePureWhite(tileView)
-                    tileView.release()
-                    if (isBlank) {
-                        x0 += tileSize
-                        continue
+            val gcScale = if (max(w, h) > gcMaxLong) gcMaxLong.toDouble() / max(w, h).toDouble() else 1.0
+            val gcW = max(32, (w * gcScale).roundToInt())
+            val gcH = max(32, (h * gcScale).roundToInt())
+            if (gcW != w || gcH != h) {
+                Imgproc.resize(bgrMat, gcBgrU8, Size(gcW.toDouble(), gcH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+            } else {
+                bgrMat.copyTo(gcBgrU8)
+            }
+            val pt = (32 - gcH % 32) % 32
+            val pl = (32 - gcW % 32) % 32
+            if (pt > 0 || pl > 0) {
+                Core.copyMakeBorder(gcBgrU8, gcPadU8, pt, 0, pl, 0, Core.BORDER_REPLICATE)
+            } else {
+                gcBgrU8.copyTo(gcPadU8)
+            }
+
+            val gpW = gcPadU8.cols()
+            val gpH = gcPadU8.rows()
+            val gpHw = gpW * gpH
+            val gcBytes = ByteArray(gpHw * 3)
+            gcPadU8.get(0, 0, gcBytes)
+            val gcFloat = FloatArray(3 * gpHw)
+            var bi = 0
+            for (p in 0 until gpHw) {
+                gcFloat[p] = (gcBytes[bi++].toInt() and 0xFF) / 255.0f
+                gcFloat[gpHw + p] = (gcBytes[bi++].toInt() and 0xFF) / 255.0f
+                gcFloat[2 * gpHw + p] = (gcBytes[bi++].toInt() and 0xFF) / 255.0f
+            }
+
+            val gcInputName = gcSession.inputNames.first()
+            val shadeArr = FloatArray(gcW * gcH * 3)
+            OnnxTensor.createTensor(
+                ortEnv,
+                FloatBuffer.wrap(gcFloat),
+                longArrayOf(1, 3, gpH.toLong(), gpW.toLong())
+            ).use { tensor ->
+                gcSession.run(mapOf(gcInputName to tensor)).use { result ->
+                    val outTensor = result[0] as OnnxTensor
+                    val oShape = outTensor.info.shape
+                    if (oShape.size != 4 || oShape[1] != 3L) return null
+                    val oh = oShape[2].toInt()
+                    val ow = oShape[3].toInt()
+                    val ohw = ow * oh
+                    val fb = outTensor.floatBuffer
+                    val rawShade = FloatArray(fb.remaining())
+                    fb.get(rawShade)
+
+                    var dstIdx = 0
+                    for (r in pt until pt + gcH) {
+                        val rowBase = r * ow
+                        for (c in pl until pl + gcW) {
+                            val idx = rowBase + c
+                            shadeArr[dstIdx++] = rawShade[idx]
+                            shadeArr[dstIdx++] = rawShade[ohw + idx]
+                            shadeArr[dstIdx++] = rawShade[2 * ohw + idx]
+                        }
                     }
+                }
+            }
 
-                    val py0 = max(0, y0 - pad)
-                    val px0 = max(0, x0 - pad)
-                    val py1 = min(h, y1 + pad)
-                    val px1 = min(w, x1 + pad)
-                    val cw = px1 - px0
-                    val ch = py1 - py0
+            shadeSmallF32.create(gcH, gcW, CvType.CV_32FC3)
+            shadeSmallF32.put(0, 0, shadeArr)
+            Imgproc.resize(shadeSmallF32, shadeFullF32, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            Core.max(shadeFullF32, Scalar(1e-4, 1e-4, 1e-4), shadeFullF32)
 
-                    val cropView = workMat.submat(py0, py1, px0, px1)
-                    val rgbCrop = Mat()
-                    try {
-                        Imgproc.cvtColor(cropView, rgbCrop, Imgproc.COLOR_BGR2RGB)
-                        val hw = cw * ch
-                        val inBytes = ByteArray(hw * 3)
-                        rgbCrop.get(0, 0, inBytes)
+            bgrMat.convertTo(workF32, CvType.CV_32FC3, 1.0 / 255.0)
+            Core.divide(workF32, shadeFullF32, corrF32)
+            Core.min(corrF32, Scalar(1.0, 1.0, 1.0), corrF32)
+            Core.max(corrF32, Scalar(0.0, 0.0, 0.0), corrF32)
 
-                        val floatIn = FloatArray(3 * hw)
-                        var bi = 0
-                        for (p in 0 until hw) {
-                            floatIn[p] = (inBytes[bi++].toInt() and 0xFF) / 255.0f
-                            floatIn[hw + p] = (inBytes[bi++].toInt() and 0xFF) / 255.0f
-                            floatIn[2 * hw + p] = (inBytes[bi++].toInt() and 0xFF) / 255.0f
+            val outU8 = Mat()
+            corrF32.convertTo(outU8, CvType.CV_8UC3, 255.0)
+            if (oofMask != null && !oofMask.empty()) {
+                val resizedMask = Mat()
+                oofResized = resizedMask
+                if (oofMask.rows() == h && oofMask.cols() == w) {
+                    oofMask.copyTo(resizedMask)
+                } else {
+                    Imgproc.resize(oofMask, resizedMask, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
+                }
+                outU8.setTo(Scalar(255.0, 255.0, 255.0), resizedMask)
+            }
+            return outU8
+        } catch (e: Exception) {
+            Log.w(TAG, "GC-Net illumination inference error", e)
+            return null
+        } finally {
+            gcBgrU8.release()
+            gcPadU8.release()
+            shadeSmallF32.release()
+            shadeFullF32.release()
+            workF32.release()
+            corrF32.release()
+            oofResized?.release()
+        }
+    }
+
+    /**
+     * 全离线非 GAN 文档专用去模糊/去噪 U-Net（doc_resunet_bc32.onnx，Weight-Only FP16 仅 3.86 MB）：
+     * - 基于 5 万张真实扫描 PDF 文字裁剪用纯 L1 像素损失训练（绝对零 GAN 幻觉变形！）；
+     * - 仅在纯中性单通道灰度 `grayMat` 上运行，确保输出 100% 零色差；
+     * - 采用 512×512（32px 升余弦羽化重叠）+ 基于局部 `dipFullMat` 的安全空白块零耗时跳过（maxDip < 9.5），
+     *   全程复用单套 tile 缓冲区（Java 堆峰值 < 15 MB），原生 C++ Mat 累加防 OOM。
+     */
+    fun denoiseDocumentGrayResUNet(
+        grayMat: Mat,
+        dipFullMat: Mat,
+        tileSize: Int = 512,
+        overlap: Int = 32
+    ): Mat? {
+        val session = ensureDocResUNet() ?: return null
+        val w = grayMat.cols()
+        val h = grayMat.rows()
+        if (w < 64 || h < 64) return null
+
+        val ortEnv = ensureEnv()
+        val grayPad = Mat()
+        val dipPad = Mat()
+        var accF32: Mat? = null
+        var wAccF32: Mat? = null
+        var tileAccMat: Mat? = null
+        var tileWMat: Mat? = null
+        var normOutF32: Mat? = null
+
+        try {
+            val padBottom = max(0, tileSize - h)
+            val padRight = max(0, tileSize - w)
+            if (padBottom > 0 || padRight > 0) {
+                Core.copyMakeBorder(grayMat, grayPad, 0, padBottom, 0, padRight, Core.BORDER_REPLICATE)
+                Core.copyMakeBorder(dipFullMat, dipPad, 0, padBottom, 0, padRight, Core.BORDER_CONSTANT, Scalar(0.0))
+            } else {
+                grayMat.copyTo(grayPad)
+                dipFullMat.copyTo(dipPad)
+            }
+            val ph = grayPad.rows()
+            val pw = grayPad.cols()
+            val ys = buildTileStarts(ph, tileSize, overlap)
+            val xs = buildTileStarts(pw, tileSize, overlap)
+
+            val acc = Mat.zeros(ph, pw, CvType.CV_32FC1).also { accF32 = it }
+            val wAcc = Mat.zeros(ph, pw, CvType.CV_32FC1).also { wAccF32 = it }
+            val tileAcc = Mat(tileSize, tileSize, CvType.CV_32FC1).also { tileAccMat = it }
+            val tileW = Mat(tileSize, tileSize, CvType.CV_32FC1).also { tileWMat = it }
+
+            val ramp1D = FloatArray(tileSize) { 1.0f }
+            if (overlap > 0 && overlap * 2 <= tileSize) {
+                val denom = max(1, overlap - 1).toFloat()
+                for (i in 0 until overlap) {
+                    val v = (0.5 - 0.5 * cos(PI * i / denom)).toFloat().coerceAtLeast(1e-4f)
+                    ramp1D[i] = v
+                    ramp1D[tileSize - 1 - i] = v
+                }
+            }
+
+            val tileHw = tileSize * tileSize
+            val tileGrayBytes = ByteArray(tileHw)
+            val tileDipBytes = ByteArray(tileHw)
+            val floatIn3 = FloatArray(3 * tileHw)
+            val predNchw = FloatArray(3 * tileHw)
+            val predWeighted = FloatArray(tileHw)
+            val wtMask1C = FloatArray(tileHw)
+            val inputName = session.inputNames.first()
+
+            for (y0 in ys) {
+                val y1 = y0 + tileSize
+                for (x0 in xs) {
+                    val x1 = x0 + tileSize
+                    val dipSub = dipPad.submat(y0, y1, x0, x1)
+                    dipSub.get(0, 0, tileDipBytes)
+                    dipSub.release()
+
+                    var maxDip = 0
+                    for (b in tileDipBytes) {
+                        val v = b.toInt() and 0xFF
+                        if (v > maxDip) {
+                            maxDip = v
+                            if (maxDip >= 10) break
+                        }
+                    }
+                    val skipBlank = maxDip < 10
+
+                    if (!skipBlank) {
+                        val graySub = grayPad.submat(y0, y1, x0, x1)
+                        graySub.get(0, 0, tileGrayBytes)
+                        graySub.release()
+
+                        for (p in 0 until tileHw) {
+                            val gv = (tileGrayBytes[p].toInt() and 0xFF) / 255.0f
+                            floatIn3[p] = gv
+                            floatIn3[tileHw + p] = gv
+                            floatIn3[2 * tileHw + p] = gv
                         }
 
                         OnnxTensor.createTensor(
                             ortEnv,
-                            FloatBuffer.wrap(floatIn),
-                            longArrayOf(1, 3, ch.toLong(), cw.toLong())
+                            FloatBuffer.wrap(floatIn3),
+                            longArrayOf(1, 3, tileSize.toLong(), tileSize.toLong())
                         ).use { tensor ->
                             session.run(mapOf(inputName to tensor)).use { result ->
                                 val outTensor = result[0] as OnnxTensor
-                                val oShape = outTensor.info.shape // [1, 3, ch*2, cw*2]
-                                if (oShape.size != 4 || oShape[1] != 3L) return@use
-                                val oh = oShape[2].toInt()
-                                val ow = oShape[3].toInt()
-                                val ohw = ow * oh
-                                val fb = outTensor.floatBuffer
-                                val all = FloatArray(fb.remaining())
-                                fb.get(all)
-
-                                val outTileBytes = ByteArray(ohw * 3)
-                                var di = 0
-                                for (p in 0 until ohw) {
-                                    // 输出 NCHW RGB -> 直接写回 OpenCV BGR 顺序，省去一次 cvtColor！
-                                    val r = (all[p] * 255.0f + 0.5f).toInt().coerceIn(0, 255).toByte()
-                                    val g = (all[ohw + p] * 255.0f + 0.5f).toInt().coerceIn(0, 255).toByte()
-                                    val b = (all[2 * ohw + p] * 255.0f + 0.5f).toInt().coerceIn(0, 255).toByte()
-                                    outTileBytes[di++] = b
-                                    outTileBytes[di++] = g
-                                    outTileBytes[di++] = r
+                                val oShape = outTensor.info.shape
+                                if (oShape.size != 4 || oShape[1] != 3L || oShape[2] != tileSize.toLong() || oShape[3] != tileSize.toLong()) {
+                                    return null
                                 }
-                                val srCrop = Mat(oh, ow, CvType.CV_8UC3)
-                                try {
-                                    srCrop.put(0, 0, outTileBytes)
-                                    val oy0 = (y0 - py0) * scale
-                                    val ox0 = (x0 - px0) * scale
-                                    val validH = (y1 - y0) * scale
-                                    val validW = (x1 - x0) * scale
-                                    if (oy0 + validH <= oh && ox0 + validW <= ow) {
-                                        val validSrc = srCrop.submat(oy0, oy0 + validH, ox0, ox0 + validW)
-                                        val dstRoi = outMat.submat(y0 * scale, y1 * scale, x0 * scale, x1 * scale)
-                                        validSrc.copyTo(dstRoi)
-                                        validSrc.release()
-                                        dstRoi.release()
-                                    }
-                                } finally {
-                                    srCrop.release()
-                                }
+                                outTensor.floatBuffer.get(predNchw)
                             }
                         }
-                    } finally {
-                        cropView.release()
-                        rgbCrop.release()
                     }
-                    x0 += tileSize
+
+                    var p = 0
+                    for (ry in 0 until tileSize) {
+                        val wy = when {
+                            y0 == 0 && ry < overlap -> 1.0f
+                            y1 == ph && ry >= tileSize - overlap -> 1.0f
+                            else -> ramp1D[ry]
+                        }
+                        for (cx in 0 until tileSize) {
+                            val wx = when {
+                                x0 == 0 && cx < overlap -> 1.0f
+                                x1 == pw && cx >= tileSize - overlap -> 1.0f
+                                else -> ramp1D[cx]
+                            }
+                            val wt = wy * wx
+                            wtMask1C[p] = wt
+                            if (skipBlank) {
+                                predWeighted[p] = wt
+                            } else {
+                                val avg = ((predNchw[p] + predNchw[tileHw + p] + predNchw[2 * tileHw + p]) * (1.0f / 3.0f)).coerceIn(0.0f, 1.0f)
+                                predWeighted[p] = avg * wt
+                            }
+                            p++
+                        }
+                    }
+
+                    tileAcc.put(0, 0, predWeighted)
+                    tileW.put(0, 0, wtMask1C)
+                    val accSub = acc.submat(y0, y1, x0, x1)
+                    val wAccSub = wAcc.submat(y0, y1, x0, x1)
+                    Core.add(accSub, tileAcc, accSub)
+                    Core.add(wAccSub, tileW, wAccSub)
+                    accSub.release()
+                    wAccSub.release()
                 }
-                y0 += tileSize
             }
-            // 超采样抗锯齿回落到标准打印级分辨率（~230-240 DPI），线条极度顺滑纤细且文件小巧
-            val srLong = max(outMat.cols(), outMat.rows())
-            if (targetOutLong in 800 until srLong) {
-                val ds = targetOutLong.toDouble() / srLong.toDouble()
-                val fw = max(64, (outMat.cols() * ds).toInt())
-                val fh = max(64, (outMat.rows() * ds).toInt())
-                val finalMat = Mat()
-                Imgproc.resize(outMat, finalMat, Size(fw.toDouble(), fh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
-                outMat.release()
-                return finalMat
-            }
-            return outMat
+
+            val roiAcc = acc.submat(0, h, 0, w)
+            val roiW = wAcc.submat(0, h, 0, w)
+            val normOut = Mat().also { normOutF32 = it }
+            Core.max(roiW, Scalar(1e-6), roiW)
+            Core.divide(roiAcc, roiW, normOut)
+            roiAcc.release()
+            roiW.release()
+            Core.min(normOut, Scalar(1.0), normOut)
+            Core.max(normOut, Scalar(0.0), normOut)
+
+            val outU8 = Mat()
+            normOut.convertTo(outU8, CvType.CV_8UC1, 255.0)
+            return outU8
         } catch (e: Exception) {
-            Log.w(TAG, "Text-SR 2x inference error", e)
-            outMat.release()
+            Log.w(TAG, "DocResUNet gray inference error", e)
             return null
         } finally {
-            workMat.release()
+            grayPad.release()
+            dipPad.release()
+            accF32?.release()
+            wAccF32?.release()
+            tileAccMat?.release()
+            tileWMat?.release()
+            normOutF32?.release()
         }
     }
 
-    private fun isTilePureWhite(bgrTile: Mat): Boolean {
-        val n = bgrTile.cols() * bgrTile.rows() * 3
-        if (n <= 0) return true
-        val bytes = ByteArray(n)
-        bgrTile.get(0, 0, bytes)
-        var minV = 255
-        var maxV = 0
-        for (i in 0 until n) {
-            val v = bytes[i].toInt() and 0xFF
-            if (v < 232) return false
-            if (v < minV) minV = v
-            if (v > maxV) maxV = v
+    private fun buildTileStarts(total: Int, tileSize: Int, overlap: Int): IntArray {
+        if (total <= tileSize) return intArrayOf(0)
+        val stride = max(1, tileSize - overlap)
+        val starts = ArrayList<Int>()
+        var cur = 0
+        while (cur + tileSize < total) {
+            starts.add(cur)
+            cur += stride
         }
-        return (maxV - minV) <= 16
+        val last = total - tileSize
+        if (starts.isEmpty() || starts.last() != last) {
+            starts.add(last)
+        }
+        return starts.toIntArray()
     }
 }

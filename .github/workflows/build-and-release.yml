@@ -79,9 +79,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/assets/models
-          key: clearscan-onnx-models-v2
+          key: clearscan-onnx-models-v4
 
-      - name: Fetch Offline ONNX Models (DocAligner + UVDoc + 2xNomosUni Text-SR)
+      - name: Fetch Offline ONNX Models (DocAligner + UVDoc + GC-Net + DocResUNet)
         if: steps.cache-models.outputs.cache-hit != 'true'
         run: |
           mkdir -p app/src/main/assets/models
@@ -90,11 +90,47 @@ jobs:
             -o app/src/main/assets/models/lcnet100_h_e_bifpn_256_fp32.onnx
 
           curl -fL --retry 3 \
-            "https://huggingface.co/notaneimu/onnx-image-models/resolve/main/2xNomosUni_compact_otf_medium.onnx" \
-            -o app/src/main/assets/models/text_sr_2x.onnx
+            "https://huggingface.co/jere1882/document-image-denoising/resolve/main/residual_unet_bc32/model_fp32.onnx" \
+            -o /tmp/doc_resunet_bc32_fp32.onnx
 
-          python3 - << 'PY'
-          import json, urllib.request, zipfile, io, pathlib
+          curl -fL --retry 3 \
+            "https://api.nuget.org/v3-flatcontainer/sdcb.simdgcdrnet.models/1.0.0/sdcb.simdgcdrnet.models.1.0.0.nupkg" \
+            -o /tmp/gcdrnet.nupkg || curl -fL --retry 3 \
+            "https://github.com/sdcb/SimdGcdrNet/releases/download/v1.0.0/Sdcb.SimdGcdrNet.Models.1.0.0.nupkg" \
+            -o /tmp/gcdrnet.nupkg
+
+          python3 -m venv /tmp/onnx_venv
+          /tmp/onnx_venv/bin/pip install --quiet onnx numpy
+          /tmp/onnx_venv/bin/python - << 'PY'
+          import json, urllib.request, zipfile, io, pathlib, re, struct
+          import numpy as np
+          import onnx
+          from onnx import TensorProto, helper, numpy_helper
+
+          def to_weight_only_fp16(mod, out_path):
+              g = mod.graph
+              cast_nodes = []
+              converted = 0
+              for init in list(g.initializer):
+                  if init.data_type == TensorProto.FLOAT:
+                      arr = numpy_helper.to_array(init)
+                      if arr.size >= 256:
+                          orig_name = init.name
+                          f16_name = orig_name + "_f16"
+                          arr_f16 = np.clip(arr, -65504.0, 65504.0).astype(np.float16)
+                          init.CopyFrom(numpy_helper.from_array(arr_f16, name=f16_name))
+                          cast_nodes.append(
+                              helper.make_node("Cast", [f16_name], [orig_name], name=f"cast_w_{converted}", to=TensorProto.FLOAT)
+                          )
+                          converted += 1
+              existing = list(g.node)
+              del g.node[:]
+              g.node.extend(cast_nodes)
+              g.node.extend(existing)
+              onnx.checker.check_model(mod)
+              onnx.save(mod, str(out_path))
+              print(f"Converted {converted} weights -> {out_path} ({out_path.stat().st_size / 1e6:.2f} MB)")
+
           meta = json.loads(urllib.request.urlopen("https://pypi.org/pypi/docuwarp/json", timeout=30).read())
           wheel_url = next(u["url"] for u in meta["urls"] if u["filename"].endswith(".whl"))
           raw = urllib.request.urlopen(wheel_url, timeout=60).read()
@@ -103,9 +139,34 @@ jobs:
               out = pathlib.Path("app/src/main/assets/models/uvdoc.onnx")
               out.write_bytes(zf.read(member))
               print(f"Extracted {member} -> {out} ({out.stat().st_size / 1e6:.2f} MB)")
-          sr_size = pathlib.Path("app/src/main/assets/models/text_sr_2x.onnx").stat().st_size
-          assert sr_size > 1_000_000, f"text_sr_2x.onnx unexpectedly small: {sr_size}"
+
+          with zipfile.ZipFile("/tmp/gcdrnet.nupkg", "r") as zf:
+              dll_member = next(n for n in zf.namelist() if n.endswith("Sdcb.SimdGcdrNet.Models.dll"))
+              dll = zf.read(dll_member)
+
+          gc_mod = None
+          for m in re.finditer(b"pytorch", dll):
+              pos = m.start()
+              for off in range(2, 24):
+                  p0 = pos - off
+                  if p0 >= 4 and dll[p0] == 0x08 and dll[p0 + 1] in (6, 7, 8, 9, 10, 11, 12):
+                      sz = struct.unpack_from("<I", dll, p0 - 4)[0]
+                      if 1_000_000 < sz and p0 + sz <= len(dll):
+                          mod = onnx.load_from_string(dll[p0:p0 + sz])
+                          if mod.graph.input[0].type.tensor_type.shape.dim[1].dim_value == 3:
+                              gc_mod = mod
+                          break
+          assert gc_mod is not None, "Failed to extract GC-Net from nupkg"
+          to_weight_only_fp16(gc_mod, pathlib.Path("app/src/main/assets/models/gcdrnet_gcnet.onnx"))
+
+          res_mod = onnx.load("/tmp/doc_resunet_bc32_fp32.onnx")
+          to_weight_only_fp16(res_mod, pathlib.Path("app/src/main/assets/models/doc_resunet_bc32.onnx"))
+
+          for req_name, min_sz in [("uvdoc.onnx", 5_000_000), ("gcdrnet_gcnet.onnx", 2_000_000), ("doc_resunet_bc32.onnx", 2_000_000)]:
+              p = pathlib.Path("app/src/main/assets/models") / req_name
+              assert p.exists() and p.stat().st_size > min_sz, f"Invalid asset {p}"
           PY
+          rm -rf /tmp/gcdrnet.nupkg /tmp/doc_resunet_bc32_fp32.onnx /tmp/onnx_venv
           ls -lh app/src/main/assets/models
 
       - name: Set up JDK 17

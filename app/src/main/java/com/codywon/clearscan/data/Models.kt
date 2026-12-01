@@ -7,7 +7,8 @@ enum class ScanFilterMode(
     val label: String,
     val subtitle: String
 ) {
-    SUPER_HD("super_hd", "超清扫描", "白底锐字·彩章保鲜"),
+    SUPER_HD("super_hd", "超清扫描", "白底锐字·零色块保真"),
+    OCR_VECTOR("ocr_vector", "电子重绘", "离线OCR·矢量级锐字"),
     BW_STAMP("bw_stamp", "合同红章", "极致黑白·鲜红公章"),
     MAGIC_COLOR("magic_color", "魔法色彩", "增亮去黄·全彩保真"),
     BW_CRISP("bw_crisp", "极致黑白", "印刷级无锯齿"),
