@@ -547,9 +547,16 @@ class OnnxAiModels(private val context: Context) {
                     val physW = max(1f, spansX[gridH / 2] * 0.5f * srcW)
                     val physH = max(1f, spansY[gridW / 2] * 0.5f * srcH)
                     val physAspect = (physW / physH).toDouble().coerceIn(0.55, 1.80)
-                    val rawOutH = min(2800.0, max(bgrMat.rows().toDouble(), bgrMat.rows().toDouble() * (extGridH.toDouble() / gridH.toDouble())))
+                    val rawOutH = min(
+                        2800.0,
+                        max(1680.0, max(bgrMat.rows().toDouble(), bgrMat.rows().toDouble() * (extGridH.toDouble() / gridH.toDouble())))
+                    )
                     val outH = max(64, rawOutH.roundToInt())
                     val outW = max(64, (outH * physAspect).roundToInt())
+                    val origMinX = padX + 0.5f
+                    val origMaxX = padX + bgrMat.cols() - 1.5f
+                    val origMinY = padY + 0.5f
+                    val origMaxY = padY + bgrMat.rows() - 1.5f
 
                     val mapX = Mat(outH, outW, CvType.CV_32FC1)
                     val mapY = Mat(outH, outW, CvType.CV_32FC1)
@@ -588,7 +595,7 @@ class OnnxAiModels(private val context: Context) {
 
                             val rawMx = (ux + 1.0f) * 0.5f * (srcW - 1.0f)
                             val rawMy = (uy + 1.0f) * 0.5f * (srcH - 1.0f)
-                            if (rawMx < 1.0f || rawMx > srcW - 2.0f || rawMy < 1.0f || rawMy > srcH - 1.5f) {
+                            if (rawMx < origMinX || rawMx > origMaxX || rawMy < origMinY || rawMy > origMaxY) {
                                 oofBytes[outRow + x] = 255.toByte()
                                 anyOof = true
                             }
